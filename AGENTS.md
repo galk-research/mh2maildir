@@ -7,7 +7,7 @@ script that recursively converts MH-format mailboxes into Maildir-format
 mailboxes. `README.md` documents the supported invocation and behavior.
 
 The script depends on Perl's `File::Copy`, `Date::Parse`, and `Sys::Hostname`
-modules. There is no build system or automated test suite.
+modules. There is no build step. Automated regression tests live in `t/`.
 
 ## Working conventions
 
@@ -27,10 +27,12 @@ modules. There is no build system or automated test suite.
 
 ## Validation
 
-Run the syntax check after changing the script:
+After changing the script or tests, run the syntax check and the full
+regression suite from the repository root.
 
 ```sh
 perl -c mh2maildir
+prove -r t/
 ```
 
 For behavioral changes, create a minimal temporary MH directory containing
