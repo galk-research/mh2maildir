@@ -293,28 +293,49 @@ sub convert_dir {
     foreach my $message (@messages) {
         my $file = $message->{file};
         my $info = $message->{info};
-        my $messagefn = $info->{"new"} ? "new/" : "cur/";
         my %flags = map { $_ => 1 } split //, ($info->{"flags"} || '');
 
         $flags{$junk_flag} = 1 if $info->{spam} && defined $junk_flag;
         $info->{"flags"} = join('', sort keys %flags);
 
-        # See http://www.courier-mta.org/maildir.html for the format of the
-        # file name.
-        $messagefn .= sprintf ("%d.%d_%d.%s:2,%s", $info->{"time"}, $$,
-                                $info->{"msgcount"}, $info->{"host"}, $info->{"flags"});
-
-        copy "$src_dir/$file", "$dst_dir/$messagefn"
-            or die "Fatal: unable to copy $src_dir/$file to $dst_dir/$messagefn: $!\n";
-        chmod 0600, "$dst_dir/$messagefn"
-            or die "Fatal: unable to set permissions on $dst_dir/$messagefn: $!\n";
-        utime $info->{"time"}, $info->{"time"}, "$dst_dir/$messagefn"
-            or die "Fatal: unable to set timestamps on $dst_dir/$messagefn: $!\n";
+        my $path = copy_message("$src_dir/$file", $dst_dir, $info);
         $msg_counter++;
-        print "DEBUG: wrote $dst_dir/$messagefn\n" if $DEBUG > 0;
+        print "DEBUG: wrote $path\n" if $DEBUG > 0;
     }
 
     print "INFO: messages in ${dst_dir}: $msg_counter\n";
+}
+
+sub copy_message {
+    my ($source, $maildir, $info) = @_;
+    my $subdir = $info->{new} ? 'new' : 'cur';
+    my $base = sprintf("%d.%d_%d.%s", $info->{time}, $$,
+                       $info->{msgcount}, $info->{host});
+    my ($path, $output);
+
+    # A pair such as 1 and ,1 can share a mark record and timestamp.
+    # Reserve the name atomically and keep any suffix before the flags.
+    for (my $attempt = 0; ; $attempt++) {
+        my $suffix = $attempt ? ".$attempt" : '';
+        $path = "$maildir/$subdir/$base$suffix:2,$info->{flags}";
+        last if sysopen($output, $path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+        die "Fatal: unable to create $path: $!\n" unless $! == EEXIST;
+    }
+
+    eval {
+        copy($source, $output)
+            or die "Fatal: unable to copy $source to $path: $!\n";
+        close $output or die "Fatal: unable to close $path: $!\n";
+        chmod 0600, $path or die "Fatal: unable to set permissions on $path: $!\n";
+        utime $info->{time}, $info->{time}, $path
+            or die "Fatal: unable to set timestamps on $path: $!\n";
+        1;
+    } or do {
+        my $error = $@;
+        unlink $path or warn "WARN: unable to remove incomplete copy $path: $!\n";
+        die $error;
+    };
+    return $path;
 }
 
 sub read_mark_file {
