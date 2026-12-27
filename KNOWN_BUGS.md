@@ -7,10 +7,21 @@ Keep each report here after it is fixed. Change its status from **Open** to
 
 **Resolved** in `9a06900`.
 
-As reported in `CLAWS-SUMMARY.md`, converting a numbered message without a
-usable mark file failed with `Can't use string ("5") as a HASH ref`.
-`find_all()` returned a hash in scalar context. It now returns a hash
-reference, so plain MH conversion and metadata fallback can copy the message.
+In `f039d77`, converting an MH folder containing a numbered file such as
+`1` and no `.sylpheed_mark` crashed before copying the first message.
+Folders containing only `.claws_mark` hit the same fallback because the
+converter recognized only the Sylpheed filename.
+
+The fallback inferred message state from the filename and headers.
+`convert_dir()` assigned `$info = find_all($src_dir, $file)`, so Perl
+evaluated `return %info` in scalar context. On the affected Perl version,
+the five-key hash yielded the number `5`. Reading `$info->{"new"}` to choose
+between `new/` and `cur/` then failed at line 257 with
+`Can't use string ("5") as a HASH ref while "strict refs" in use`.
+
+`find_all()` now uses `return \%info` to give the caller the same kind of
+hash reference it receives from the mark reader. Plain MH conversion and
+metadata fallback can both use that record to copy the message.
 
 ## 2. Messages named `1` and `,1` could overwrite each other
 
