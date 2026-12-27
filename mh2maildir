@@ -345,6 +345,40 @@ sub read_mark_file {
     my $version;
     my $byte_order;
 
+# Useful stuff defined in sylpheed source code:
+#
+#    From: defs.h:
+##define MARK_FILE        ".sylpheed_mark"
+##define MARK_VERSION     2
+#
+#
+# The mark file is organized like this:
+#   * one 4 bytes integer containing the version number
+#   * then a loop:
+#       * 4 bytes integer for the message number
+#       * 4 bytes integer for the flags of the message
+#
+#    From procmsg.h:
+##define MSG_NEW          (1U << 0)
+##define MSG_UNREAD       (1U << 1)
+##define MSG_MARKED       (1U << 2)
+##define MSG_DELETED      (1U << 3)
+##define MSG_REPLIED      (1U << 4)
+##define MSG_FORWARDED    (1U << 5)
+
+# How to write the info for maildir files, from
+# http://www.courier-mta.org/maildir.html:
+#     Here, info represents the state of the message, and it consists of zero
+#     or more boolean flags chosen from the following: "D" - this is a 'draft'
+#     message, "R" - this message has been replied to, "S" - this message has
+#     been viewed (seen), "T" - this message has been marked to be deleted
+#     (trashed), but is not yet removed (messages are removed from maildirs
+#     simply by deleting their file), "F" - this message has been marked by the
+#     user, for some purpose. These flags must be stored in alphabetical order.
+#     New messages contain only the :2, suffix, with no flags, indicating that
+#     the messages were not seen, replied, marked, or deleted.
+
+
     open my $mark_handle, '<', $mark_path or do {
         warn "WARN: unable to open $mark_path: $!; using plain-MH inference for this folder.\n";
         return undef;
@@ -394,6 +428,9 @@ sub read_mark_file {
         my $message_int = unpack($byte_order, $message);
         my $flags_int = unpack($byte_order, $flags);
         my %maildir_flags;
+
+# See MSG_**** flags above, beginning of this function.
+# See Maildir naming standard above, beginning of this function.
 
         $maildir_flags{'F'} = 1 if $flags_int & (1 << 2);
         $maildir_flags{'P'} = 1 if $flags_int & (1 << 5);

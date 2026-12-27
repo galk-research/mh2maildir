@@ -5,6 +5,15 @@ MH-format mailbox tree into Maildir-format mailboxes. It preserves folder
 names, message contents, timestamps, and supported message states. Source
 messages are copied; they are not deleted or rewritten.
 
+The script handles several variant MH origins:
+- plain MH
+- [Sylpheed mail](https://www.sylpheed.org/)
+- [Claws mail](https://www.claws-mail.org)
+
+The output Maildir is formatted to be compatible with Dovecot.
+See http://www.courier-mta.org/maildir.html for the format of the file names.
+
+
 ## Usage
 
 ```text

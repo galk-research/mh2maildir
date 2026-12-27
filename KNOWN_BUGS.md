@@ -3,9 +3,7 @@
 Keep each report here after it is fixed. Change its status from **Open** to
 **Resolved** and record the commit that fixed it.
 
-## 1. Plain MH conversion crashed on the first message
-
-**Resolved** in `9a06900`.
+## 1. Plain MH conversion crashed on the first message: **Resolved** in `9a06900`.
 
 In `f039d77`, converting an MH folder containing a numbered file such as
 `1` and no `.sylpheed_mark` crashed before copying the first message.
@@ -23,9 +21,10 @@ between `new/` and `cur/` then failed at line 257 with
 hash reference it receives from the mark reader. Plain MH conversion and
 metadata fallback can both use that record to copy the message.
 
-## 2. Messages named `1` and `,1` could overwrite each other
+Run `prove t/plain-mh-fallback.t` to check plain MH conversion without
+metadata and fallback when a Claws mark file lacks a message record.
 
-**Resolved** in `ec7638d`.
+## 2. Messages named `1` and `,1` could overwrite each other: **Resolved** in `ec7638d`.
 
 In `9a06900`, Sylpheed and Claws modes used the same mark record for `1`
 and `,1` in a folder. When their timestamps also matched, both messages
