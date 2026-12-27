@@ -7,7 +7,7 @@ messages are copied; they are not deleted or rewritten.
 
 The script handles several variant MH origins:
 - plain MH
-- [Sylpheed mail](https://www.sylpheed.org/)
+- [Sylpheed mail](https://sylpheed.sraoss.jp/en/index.html)
 - [Claws mail](https://www.claws-mail.org)
 
 The output Maildir is formatted to be compatible with Dovecot.
