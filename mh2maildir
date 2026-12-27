@@ -22,25 +22,39 @@ use strict;
 use File::Copy;
 use Date::Parse;
 use Sys::Hostname;
+use Getopt::Long qw(GetOptions);
+use Fcntl qw(:DEFAULT :flock);
+use Errno qw(EEXIST);
 
 my $BASE_DIR = "$ENV{'HOME'}/Maildir";
 my $DEBUG = 0;
-my $use_sylpheed = 1;
+my $mode = 'plain-mh';
 
 MAIN: {
-    my($src_dir, $dir_name, $start_dir, $dst_dir);
+    my($start_dir, $dst_dir, $help);
 
-    if ( $#ARGV < 0 ) {
-        usage();
+    Getopt::Long::Configure('no_auto_abbrev', 'no_ignore_case');
+    GetOptions(
+        'mode=s' => \$mode,
+        'help'   => \$help,
+    ) or usage(2);
+
+    usage(0) if $help;
+
+    if ($mode ne 'plain-mh' && $mode ne 'sylpheed' && $mode ne 'claws') {
+        print STDERR "Unknown mode '$mode'. Expected plain-mh, sylpheed, or claws.\n";
+        usage(2);
+    }
+
+    if (@ARGV < 1 || @ARGV > 2) {
+        usage(2);
     }
 
     $start_dir = shift @ARGV;
+    $dst_dir = @ARGV ? shift @ARGV : $BASE_DIR;
 
-    if ( "$ARGV[0]" ) {
-        $dst_dir = shift @ARGV;
-    } else {
-        $dst_dir = $BASE_DIR;
-    }
+    -d $start_dir or die("Fatal: Source directory $start_dir doesn't exist.\n");
+    length($dst_dir) or die("Fatal: Destination directory must not be empty.\n");
     if (!($dst_dir =~ /\/$/)) {
         $dst_dir .= "/";
     }
@@ -216,148 +230,272 @@ sub find_all {
     $info{"flags"} .= 'S' if $flags =~ /read/; # Seen or Read.
     $info{"flags"} .= 'T' if $flags =~ /deleted/; # Tagged for deletion.
 
-    return %info;
+    return \%info;
 }
 
 sub convert_dir {
     my $src_dir = shift @_;
     my $dst_dir = shift @_;
     my $msg_counter = 0;
-    my $no_sylpheed_mark;
     my $dir_name;
-    my $folder;
+    my $folder = undef;
+    my @entries;
+    my @messages;
 
     $dir_name = convert_dirname($src_dir);
     $dst_dir .= ".$dir_name";
     maildirmake ($dst_dir);
 
-    $no_sylpheed_mark = (!-f "$src_dir/.sylpheed_mark" || !$use_sylpheed);
-    $folder = read_sylpheed_mark($src_dir) if (!$no_sylpheed_mark);
-    $no_sylpheed_mark = 1 if ($no_sylpheed_mark || keys (%$folder) == 0);
+    if ($mode ne 'plain-mh') {
+        my $mark_file = $mode eq 'claws' ? '.claws_mark' : '.sylpheed_mark';
+        my $mark_path = "$src_dir/$mark_file";
 
-    opendir DIR, "$src_dir" || die "$!: cannot open $src_dir\n";
-    foreach (readdir DIR) {
-        print "DEBUG1: print now working on $src_dir file $_\n" if $DEBUG > 1;
-
-        if (-d "$src_dir/$_" && $_ ne "." && $_ ne "..") {
-            convert_dir("$src_dir/$_", $dst_dir);
-        } elsif ( $_ =~ /^,{0,1}\d+$/  && -f "$src_dir/$_" ) {
-            my $file;
-            my $messagefn;
-            my $info;
-
-            $file = $_;
-            if ($no_sylpheed_mark) {
-                $info = find_all ($src_dir, $file);
-            } else {
-                $info = $folder->{$file};
-                $info->{"time"} = find_time ("$src_dir/$file");
-            }
-
-            if ($info->{"new"}) {
-                $messagefn = "new/";
-            } else {
-                $messagefn = "cur/";
-            }
-            # See http://www.courier-mta.org/maildir.html for the format of the
-            # file name.
-            $messagefn .= sprintf ("%d.%d_%d.%s:2,%s", $info->{"time"}, $$,
-                                    $info->{"msgcount"}, $info->{"host"}, $info->{"flags"});
-
-            copy "$src_dir/$file", "$dst_dir/$messagefn";
-            chmod 0600, "$dst_dir/$messagefn";
-            utime $info->{"time"}, $info->{"time"}, "$dst_dir/$messagefn";
-            $msg_counter++;
-            print "DEBUG: wrote $dst_dir/$messagefn\n" if $DEBUG > 0;
+        if (-f $mark_path) {
+            $folder = read_mark_file($mark_path, $mode);
+        } else {
+            warn "WARN: $mark_path is absent; using plain-MH inference for this folder.\n";
         }
     }
 
-    closedir DIR;
+    opendir my $dir_handle, $src_dir or die "$!: cannot open $src_dir\n";
+    @entries = readdir $dir_handle;
+    closedir $dir_handle;
+
+    foreach my $entry (@entries) {
+        print "DEBUG1: now working on $src_dir file $entry\n" if $DEBUG > 1;
+
+        if (-d "$src_dir/$entry" && $entry ne "." && $entry ne "..") {
+            convert_dir("$src_dir/$entry", $dst_dir);
+        } elsif ($entry =~ /^,?\d+$/ && -f "$src_dir/$entry") {
+            my $message_number = $entry;
+            my $info;
+            $message_number =~ s/^,//;
+
+            if (defined $folder && exists $folder->{$message_number}) {
+                $info = { %{$folder->{$message_number}} };
+                $info->{"time"} = find_time("$src_dir/$entry");
+            } else {
+                if (defined $folder) {
+                    warn "WARN: selected mark file has no entry for message $message_number in $src_dir; using plain-MH inference for this message.\n";
+                }
+                $info = find_all($src_dir, $entry);
+            }
+
+            push @messages, { file => $entry, info => $info };
+        }
+    }
+
+    my $junk_flag;
+    if ($mode eq 'claws' && grep { $_->{info}->{spam} } @messages) {
+        $junk_flag = ensure_junk_keyword($dst_dir);
+    }
+
+    foreach my $message (@messages) {
+        my $file = $message->{file};
+        my $info = $message->{info};
+        my $messagefn = $info->{"new"} ? "new/" : "cur/";
+        my %flags = map { $_ => 1 } split //, ($info->{"flags"} || '');
+
+        $flags{$junk_flag} = 1 if $info->{spam} && defined $junk_flag;
+        $info->{"flags"} = join('', sort keys %flags);
+
+        # See http://www.courier-mta.org/maildir.html for the format of the
+        # file name.
+        $messagefn .= sprintf ("%d.%d_%d.%s:2,%s", $info->{"time"}, $$,
+                                $info->{"msgcount"}, $info->{"host"}, $info->{"flags"});
+
+        copy "$src_dir/$file", "$dst_dir/$messagefn"
+            or die "Fatal: unable to copy $src_dir/$file to $dst_dir/$messagefn: $!\n";
+        chmod 0600, "$dst_dir/$messagefn"
+            or die "Fatal: unable to set permissions on $dst_dir/$messagefn: $!\n";
+        utime $info->{"time"}, $info->{"time"}, "$dst_dir/$messagefn"
+            or die "Fatal: unable to set timestamps on $dst_dir/$messagefn: $!\n";
+        $msg_counter++;
+        print "DEBUG: wrote $dst_dir/$messagefn\n" if $DEBUG > 0;
+    }
+
     print "INFO: messages in ${dst_dir}: $msg_counter\n";
 }
 
-sub read_sylpheed_mark
-{
-    my $src_dir = shift @_;
+sub read_mark_file {
+    my $mark_path = shift @_;
+    my $mark_mode = shift @_;
     my %folder = ();
     my $version;
-    my $version_int;
-    my $message;
-    my $message_int;
-    my $flags;
-    my $flags_int;
-# Useful stuff defined in sylpheed source code:
-#
-#    From: defs.h:
-##define MARK_FILE        ".sylpheed_mark"
-##define MARK_VERSION     2
-#
-#    From procmsg.h:
-##define MSG_NEW          (1U << 0)
-##define MSG_UNREAD       (1U << 1)
-##define MSG_MARKED       (1U << 2)
-##define MSG_DELETED      (1U << 3)
-##define MSG_REPLIED      (1U << 4)
-##define MSG_FORWARDED    (1U << 5)
-#
-# The mark file is organized like this:
-#   * one 4 bytes integer containing the version number
-#   * then a loop:
-#       * 4 bytes integer for the message number
-#       * 4 bytes integer for the flags of the message
-#
-    open (MARK, "$src_dir/.sylpheed_mark") || return undef;
-    binmode MARK;
-    # read mark version number. We understand version 2.
-    if (read (MARK, $version, 4) != 4) {
-        print "$src_dir/.sylpheed_mark: corrupted .sylpheed_mark: no version number.\n";
-        return ();
+    my $byte_order;
+
+    open my $mark_handle, '<', $mark_path or do {
+        warn "WARN: unable to open $mark_path: $!; using plain-MH inference for this folder.\n";
+        return undef;
+    };
+    binmode $mark_handle;
+
+    my $version_length = read($mark_handle, $version, 4);
+    if (!defined $version_length || $version_length != 4) {
+        close $mark_handle;
+        warn "WARN: $mark_path has no complete version number; using plain-MH inference for this folder.\n";
+        return undef;
     }
-    $version_int = unpack ('I', $version);
-    if ($version_int != 2) {
-        print "$src_dir/.sylpheed_mark: .sylpheed_mark in a version we don't understand.\n";
-        return ();
+
+    if ($version eq pack('V', 2)) {
+        $byte_order = 'V';
+    } elsif ($version eq pack('N', 2)) {
+        $byte_order = 'N';
+    } else {
+        close $mark_handle;
+        warn "WARN: $mark_path is not a supported version-2 mark file; using plain-MH inference for this folder.\n";
+        return undef;
     }
 
     while (1) {
-        if (read (MARK, $message, 4) != 4) {
-            return \%folder;
-        }
-        $message_int = unpack ('I', $message);
-        if (read (MARK, $flags, 4) != 4) {
-            print "$src_dir/.sylpheed_mark: corrupted .sylpheed_mark: there are no flags for message $message\n";
-            return \%folder;
-        }
-        $flags_int = unpack ('I', $flags);
+        my ($message, $flags);
+        my $message_length = read($mark_handle, $message, 4);
 
-# How to write the info for maildir files, from
-# http://www.courier-mta.org/maildir.html:
-#     Here, info represents the state of the message, and it consists of zero
-#     or more boolean flags chosen from the following: "D" - this is a 'draft'
-#     message, "R" - this message has been replied to, "S" - this message has
-#     been viewed (seen), "T" - this message has been marked to be deleted
-#     (trashed), but is not yet removed (messages are removed from maildirs
-#     simply by deleting their file), "F" - this message has been marked by the
-#     user, for some purpose. These flags must be stored in alphabetical order.
-#     New messages contain only the :2, suffix, with no flags, indicating that
-#     the messages were not seen, replied, marked, or deleted.
-
-        $folder{$message_int}{"msgcount"} = $message_int;
-        $folder{$message_int}{"host"} = hostname;
-        if ($flags_int & 1) {
-            $folder{$message_int}{"new"} = 1;
-        } else {
-            $folder{$message_int}{"new"} = 0;
+        if (!defined $message_length) {
+            close $mark_handle;
+            warn "WARN: unable to read $mark_path: $!; using plain-MH inference for this folder.\n";
+            return undef;
+        }
+        last if $message_length == 0;
+        if ($message_length != 4) {
+            close $mark_handle;
+            warn "WARN: $mark_path ends with a partial message number; using plain-MH inference for this folder.\n";
+            return undef;
         }
 
-        if (!$folder{$message_int}{"new"} == 1) {
-            $folder{$message_int}{"flags"} = "";
-            $folder{$message_int}{"flags"} .= "F" if ($flags_int & 4); # MSG_MARKED
-            $folder{$message_int}{"flags"} .= "R" if ($flags_int & 16); # MSG_REPLIED
-            $folder{$message_int}{"flags"} .= "S" if (!($flags_int & 2)); # MSG_UNREAD
-            $folder{$message_int}{"flags"} .= "T" if ($flags_int & 8); # MSG_DELETED
+        my $flags_length = read($mark_handle, $flags, 4);
+        if (!defined $flags_length || $flags_length != 4) {
+            close $mark_handle;
+            warn "WARN: $mark_path has no complete flags value for a message; using plain-MH inference for this folder.\n";
+            return undef;
+        }
+
+        my $message_int = unpack($byte_order, $message);
+        my $flags_int = unpack($byte_order, $flags);
+        my %maildir_flags;
+
+        $maildir_flags{'F'} = 1 if $flags_int & (1 << 2);
+        $maildir_flags{'P'} = 1 if $flags_int & (1 << 5);
+        $maildir_flags{'R'} = 1 if $flags_int & (1 << 4);
+        $maildir_flags{'S'} = 1 if !($flags_int & (1 << 1));
+        $maildir_flags{'T'} = 1 if $flags_int & (1 << 3);
+
+        $folder{$message_int} = {
+            msgcount => $message_int,
+            host     => hostname,
+            new      => ($flags_int & (1 << 0)) ? 1 : 0,
+            flags    => join('', sort keys %maildir_flags),
+            spam     => ($mark_mode eq 'claws' && ($flags_int & (1 << 13))) ? 1 : 0,
+        };
+    }
+
+    close $mark_handle;
+    return \%folder;
+}
+
+sub ensure_junk_keyword {
+    my $maildir = shift @_;
+    my $keywords_path = "$maildir/dovecot-keywords";
+    my $uidlist_path = "$maildir/dovecot-uidlist";
+    my $uidlist_handle;
+    my $contents = '';
+    my %index_keyword;
+    my %keyword_index;
+    my $junk_index;
+
+    if (-e $uidlist_path) {
+        open $uidlist_handle, '+<', $uidlist_path
+            or die "Fatal: unable to open $uidlist_path for locking: $!\n";
+        flock($uidlist_handle, LOCK_EX)
+            or die "Fatal: unable to lock $uidlist_path: $!\n";
+    }
+
+    if (-e $keywords_path) {
+        open my $keywords_handle, '<', $keywords_path
+            or die "Fatal: unable to read $keywords_path: $!\n";
+        local $/;
+        $contents = <$keywords_handle>;
+        $contents = '' if !defined $contents;
+        close $keywords_handle
+            or die "Fatal: unable to close $keywords_path: $!\n";
+    }
+
+    foreach my $line (split /\n/, $contents, -1) {
+        $line =~ s/\r$//;
+        next if $line =~ /^\s*$/;
+
+        if ($line !~ /^\s*(\d+)\s+(\S+)\s*$/) {
+            die "Fatal: malformed keyword mapping in $keywords_path: $line\n";
+        }
+
+        my $index = 0 + $1;
+        my $keyword = $2;
+        my $normalized_keyword = lc $keyword;
+
+        if ($index < 0 || $index > 25) {
+            die "Fatal: keyword index $index in $keywords_path is outside 0..25.\n";
+        }
+        if (exists $index_keyword{$index}
+                && lc($index_keyword{$index}) ne $normalized_keyword) {
+            die "Fatal: conflicting mappings for keyword index $index in $keywords_path.\n";
+        }
+        if (exists $keyword_index{$normalized_keyword}
+                && $keyword_index{$normalized_keyword} != $index) {
+            die "Fatal: keyword $keyword is mapped to multiple indices in $keywords_path.\n";
+        }
+
+        $index_keyword{$index} = $keyword;
+        $keyword_index{$normalized_keyword} = $index;
+        $junk_index = $index if $normalized_keyword eq lc('$Junk');
+    }
+
+    return chr(ord('a') + $junk_index) if defined $junk_index;
+
+    for my $index (0 .. 25) {
+        if (!exists $index_keyword{$index}) {
+            $junk_index = $index;
+            last;
         }
     }
+    if (!defined $junk_index) {
+        die "Fatal: no free Dovecot keyword slot is available in $keywords_path.\n";
+    }
+
+    $contents .= "\n" if length($contents) && $contents !~ /\n\z/;
+    $contents .= "$junk_index \$Junk\n";
+
+    my ($temporary_path, $temporary_handle);
+    for my $attempt (0 .. 99) {
+        $temporary_path = "$keywords_path.tmp.$$.$attempt";
+        if (sysopen($temporary_handle, $temporary_path,
+                    O_WRONLY | O_CREAT | O_EXCL, 0600)) {
+            last;
+        }
+        undef $temporary_handle;
+        next if $! == EEXIST;
+        die "Fatal: unable to create temporary keyword file beside $keywords_path: $!\n";
+    }
+    defined $temporary_handle
+        or die "Fatal: unable to allocate a temporary keyword file beside $keywords_path.\n";
+
+    if (!print {$temporary_handle} $contents) {
+        my $error = $!;
+        close $temporary_handle;
+        unlink $temporary_path;
+        die "Fatal: unable to write $temporary_path: $error\n";
+    }
+    if (!close $temporary_handle) {
+        my $error = $!;
+        unlink $temporary_path;
+        die "Fatal: unable to close $temporary_path: $error\n";
+    }
+    if (!rename $temporary_path, $keywords_path) {
+        my $error = $!;
+        unlink $temporary_path;
+        die "Fatal: unable to replace $keywords_path atomically: $error\n";
+    }
+
+    return chr(ord('a') + $junk_index);
 }
 
 # The maildirmake function
@@ -377,6 +515,35 @@ sub maildirmake {
 }
 
 sub usage {
-    print "usage: $0 SourceDirectory/ [DestinationRoot/]\n";
-    exit 1;
+    my $exit_status = shift @_;
+    my $output = $exit_status == 0 ? \*STDOUT : \*STDERR;
+
+    print $output <<"USAGE";
+Usage:
+  $0 [--mode=MODE] SOURCE [DESTINATION]
+  $0 --help
+
+Recursively copy an MH mailbox tree from SOURCE into Maildir folders under
+DESTINATION. DESTINATION defaults to $BASE_DIR.
+
+Modes:
+  plain-mh   Ignore .sylpheed_mark and .claws_mark files and infer state from
+             MH message filenames and headers. This is the default.
+  sylpheed   Read .sylpheed_mark files and ignore .claws_mark files. Preserve
+             the shared forwarded state as the Maildir P flag.
+  claws      Read .claws_mark files and ignore .sylpheed_mark files. Preserve
+             forwarded as P and spam as the Dovecot \$Junk keyword.
+
+If the selected mark file is missing or invalid, the affected folder falls
+back to plain-MH inference. A missing message record falls back only for that
+message. Claws \$Junk support uses dovecot-keywords and is not portable to all
+Maildir readers. Run Claws-mode conversion while Dovecot and mail delivery are
+stopped.
+
+Examples:
+  $0 Mail Maildir
+  $0 --mode=sylpheed Mail Maildir
+  $0 --mode=claws Mail Maildir
+USAGE
+    exit $exit_status;
 }
