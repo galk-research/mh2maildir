@@ -1,35 +1,122 @@
-`mh2maildir` is a perl script to convert a mailbox in the MH format to the Maildir format. The name of this script shows how imaginative I can be ;-)
+# mh2maildir
 
-A few months ago (it was still 2004), I changed my e-mail habits. I used to use Sylpheed to download all my mails using POP3, and then I realized it was much more convenient to always have my mails available on an IMAP server. I didn't want to use the infamous [mbox](http://en.wikipedia.org/wiki/Mbox) format, and I quickly found that the [Maildir](http://cr.yp.to/proto/maildir.html) format was the best format to fit my needs. And there I was, wanting to convert my mailbox in the MH format to the Maildir format.
+`mh2maildir` is a standalone Perl script that recursively copies an
+MH-format mailbox tree into Maildir-format mailboxes. It preserves folder
+names, message contents, timestamps, and supported message states. Source
+messages are copied; they are not deleted or rewritten.
 
-After searching a bit on Internet, I found two scripts handling this task. But both had limitations:
+The script handles several variant MH origins:
+- plain MH
+- [Sylpheed mail](https://www.sylpheed.org/)
+- [Claws mail](https://www.claws-mail.org)
 
-  * [mh2maildir](http://www.informatik-vollmer.de/software/mh2maildir.html), by Jürgen Vollmer. This script uses procmail and is thus quite slow. Moreover, it does not handle really well the directory names (eg, when there's a space or a dot in the name), and the mail status is not saved (read, not read, etc.).
-  * [mh2Maildir](http://rslomkow.org/Pretender/scripts/), by Robin Slomkowski. This script does not handle subdirectories and marks all mails as read.
+The output Maildir is formatted to be compatible with Dovecot.
+See http://www.courier-mta.org/maildir.html for the format of the file names.
 
-Since I was not satisfied by the solutions I found, I chose to write my own script. This script would use the metadata from Sylpheed, which would make it easy to keep the mails status. I took Robin Slomkowski's script as a basis, and improved it. Here are the features I added:
 
-  * recursively convert directories
-  * keep the directory names
-  * if available, use metadata from Sylpheed to determine if a mail is read or not read, marked as important, deleted, or if it has been replied to
-  * fallback on the mail headers to determine if a mail is read or not read, deleted, or if it has been replied to
-  * dates of the mails are kept and used for the filenames
-  * probably some other minor features...
+## Usage
 
-Of course, before you use this script, it is highly recommended that you backup your mails and you stop the reception of new mails. The theory says no mails of the mailbox in the MH format should be deleted. But that's only theory...
-
-Here's the basic example, where mails will be put in `$HOME/Maildir`:
-
-```
-mh2maildir /path/to/MH/dir
+```text
+mh2maildir [--mode=MODE] SOURCE [DESTINATION]
+mh2maildir --help
 ```
 
-Here's another example:
+`SOURCE` is the root of the MH mailbox tree. `DESTINATION` is the Maildir
+root and defaults to `$HOME/Maildir`.
 
-```
-mh2maildir /path/to/MH/dir /path/to/new/Maildir
+The available modes are:
+
+- `plain-mh` — ignore `.sylpheed_mark` and `.claws_mark` files and infer
+  message state from MH filenames and headers. This is the default.
+- `sylpheed` — read `.sylpheed_mark` files and ignore `.claws_mark` files.
+- `claws` — read `.claws_mark` files and ignore `.sylpheed_mark` files.
+
+Examples:
+
+```sh
+# Plain MH conversion into $HOME/Maildir
+mh2maildir /path/to/MH
+
+# Plain MH conversion into an explicit destination
+mh2maildir /path/to/MH /path/to/Maildir
+
+# Preserve Sylpheed metadata
+mh2maildir --mode=sylpheed /path/to/MH /path/to/Maildir
+
+# Preserve Claws Mail metadata, including forwarded and spam state
+mh2maildir --mode=claws /path/to/MH /path/to/Maildir
 ```
 
-There is no known bug. But since I'm in no way perfect, there should be some bugs ;-) All contributions to improve the script is of course welcome.
+Run `mh2maildir --help` for a summary. Unknown options or modes, a missing
+source, and extra positional arguments are reported as errors.
+
+## Metadata and flags
+
+Sylpheed mode reads `.sylpheed_mark`; Claws mode reads `.claws_mark`. Both
+read the version-2 binary mark format and support little- and big-endian mark
+files.
+
+Supported metadata is translated to Maildir filename flags:
+
+| Message state | Maildir flag |
+| --- | --- |
+| Marked or starred | `F` |
+| Forwarded | `P` |
+| Replied | `R` |
+| Read or seen | `S` |
+| Deleted or trashed | `T` |
+
+Forwarded state is preserved in both Sylpheed and Claws modes. Maildir flags
+are written in ASCII/alphabetical order.
+
+If the selected mark file is absent, empty, unsupported, or truncated, the
+script prints a warning and uses plain-MH inference for that folder. If a
+valid mark file lacks an entry for one message, only that message falls back
+to plain-MH inference. Metadata files belonging to other modes are ignored.
+
+## Claws spam and Dovecot `$Junk`
+
+Portable Maildir has no standard single-character spam flag. In `claws`
+mode, `mh2maildir` preserves the Claws spam state as the standard IMAP
+`$Junk` keyword using Dovecot's Maildir keyword extension.
+
+For an output mailbox containing spam messages, the script:
+
+- reuses an existing case-insensitive `$Junk` entry in `dovecot-keywords`;
+- otherwise assigns `$Junk` the lowest unused keyword index from 0 through
+  25;
+- records the keyword on spam messages with the corresponding lowercase
+  Maildir flag from `a` through `z`;
+- preserves unrelated keyword mappings; and
+- writes a changed keyword file with mode `0600` through an atomic rename.
+
+If `dovecot-uidlist` exists, the script takes an exclusive lock while
+handling the keyword mapping. Malformed or conflicting mappings, duplicate
+keywords at different indices, and exhaustion of all 26 keyword slots are
+reported as fatal errors rather than overwritten.
+
+This `$Junk` representation is specific to Dovecot-compatible Maildir
+readers. Claws locked, watch-thread, and ignore-thread states do not have
+portable Maildir equivalents and are not converted.
+
+## Conversion safety
+
+Back up the source mailbox before conversion. Stop Dovecot, Claws or
+Sylpheed, mail delivery, and any other process that could change the source
+or destination while conversion is running. This is particularly important
+in Claws mode because `dovecot-keywords` must not be updated concurrently.
+
+The converter creates Maildir `tmp`, `new`, and `cur` directories as needed.
+Messages are copied with mode `0600`, and their detected timestamps are
+applied to the destination files.
+
+## Background
+
+The script was originally written in 2004 after evaluating earlier
+MH-to-Maildir converters. It was based on Robin Slomkowski's `mh2Maildir` and
+added recursive folder conversion, folder-name handling, metadata support,
+and timestamp preservation.
+
+## License
 
 This script is released under the GPL 2.0 license.
