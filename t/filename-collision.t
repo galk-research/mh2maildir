@@ -4,7 +4,7 @@ use File::Temp qw(tempdir);
 use FindBin qw($Bin);
 use Test::More;
 
-my $root = tempdir('mh2maildir-XXXXXXXX', DIR => '/tmp', CLEANUP => 1);
+my $root = tempdir('mh2mail-XXXXXXXX', DIR => '/tmp', CLEANUP => 1);
 my $src = "$root/MH";
 my $time = 1700000000;
 mkdir $src or die "$src: $!";
@@ -36,7 +36,7 @@ for my $case (
     my ($mode, $bits, $subdir, $flags) = @$case;
     write_file("$src/.${mode}_mark", pack('V3', 2, 1, $bits));
     my $dst = "$root/$mode";
-    is(system($^X, "$Bin/../mh2maildir", "--mode=$mode", $src, $dst), 0,
+    is(system($^X, "$Bin/../mh2mail", "--target=maildir", "--mode=$mode", $src, $dst), 0,
        "$mode conversion succeeds");
 
     my @files = glob("$dst/.MH/$subdir/*");

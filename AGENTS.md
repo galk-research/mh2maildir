@@ -2,7 +2,7 @@
 
 ## Project overview
 
-This repository contains a single program: `mh2maildir`, a standalone Perl
+This repository contains a single program: `mh2mail`, a standalone Perl
 script that recursively converts MH-format mailboxes into Maildir-format
 mailboxes. `README.md` documents the supported invocation and behavior.
 
@@ -21,7 +21,7 @@ modules. There is no build step. Automated regression tests live in `t/`.
   command that could write metadata or content there.
 - Do not display or add the contents of `Mail/` to Git.
 - The worktree may contain user changes. In particular, do not revert the
-  executable-bit change on `mh2maildir` without explicit direction.
+  executable-bit change on `mh2mail` without explicit direction.
 - Never use the real `Mail/` tree for validation. Use a temporary fixture and
   destination under `/tmp` instead.
 
@@ -31,7 +31,7 @@ After changing the script or tests, run the syntax check and the full
 regression suite from the repository root.
 
 ```sh
-perl -c mh2maildir
+perl -c mh2mail
 prove -r t/
 ```
 
@@ -43,5 +43,5 @@ recursive traversal or folder-name handling.
 
 ## Key files
 
-- `mh2maildir`: complete converter implementation and CLI entry point.
+- `mh2mail`: complete converter implementation and CLI entry point.
 - `README.md`: user-facing overview, examples, and feature list.

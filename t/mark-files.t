@@ -25,7 +25,7 @@ for my $order (qw(V N)) {
         subtest "$mode with pack order $order" => sub {
             my @opts = $mode eq 'default' ? () : ("--mode=$mode");
             my $out = "$dst-$mode";
-            is(convert($root, $out, @opts), '', 'no warnings');
+            like(convert($root, $out, @opts), qr/using source mtime/, 'date fallback warns');
             my %expected = (
                 sylpheed => [['cur', 'FPRST'], ['new', '']],
                 claws    => [['new', 'P'],     ['cur', '']],
@@ -59,7 +59,7 @@ for my $mode (qw(sylpheed claws)) {
             my $err = convert($root, $dst, "--mode=$mode");
             my $partial = $name eq 'missing record';
             my $scope = $partial ? 'message' : 'folder';
-            like($err, qr/\AWARN: [^\n]+for this $scope\.\n\z/, "one $scope warning");
+            like($err, qr/WARN: [^\n]+for this $scope\./, "one $scope warning");
             check_box("$dst/.MH", ["$src/1", 'cur', $partial ? 'PS' : 'S'],
                                   ["$src/2", 'cur', 'RS']);
         };

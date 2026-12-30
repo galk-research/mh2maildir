@@ -11,7 +11,7 @@ use Test::More;
 our @EXPORT = qw(fixture write_file read_file message run_cli convert check_box);
 
 sub fixture {
-    my $root = tempdir('mh2maildir-XXXXXXXX', DIR => '/tmp', CLEANUP => 1);
+    my $root = tempdir('mh2mail-XXXXXXXX', DIR => '/tmp', CLEANUP => 1);
     mkdir "$root/MH" or die $!;
     return ($root, "$root/MH", "$root/out");
 }
@@ -57,7 +57,7 @@ sub run_cli {
         chdir $root or die $!;
         open STDOUT, '>', "$root/stdout" or die $!;
         open STDERR, '>', "$root/stderr" or die $!;
-        exec $^X, "$Bin/../mh2maildir", @args or die $!;
+        exec $^X, "$Bin/../mh2mail", @args or die $!;
     }
     $while_running->() if $while_running;
     waitpid($pid, 0) == $pid or die "waitpid: $!";
@@ -68,7 +68,7 @@ sub run_cli {
 
 sub convert {
     my ($root, $dst, @options) = @_;
-    my ($status, undef, $err) = run_cli($root, @options, "$root/MH", $dst);
+    my ($status, undef, $err) = run_cli($root, "--target=maildir", @options, "$root/MH", $dst);
     is($status, 0, 'conversion succeeded') or diag $err;
     return $err;
 }

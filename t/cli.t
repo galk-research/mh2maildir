@@ -9,13 +9,15 @@ my ($root, $src, $dst) = fixture();
 my ($status, $help, $err) = run_cli($root, '--help');
 is($status, 0, 'help succeeds');
 is($err, '', 'no help errors');
-for my $text ('plain-mh', 'sylpheed', 'claws', "$root/Maildir", 'Dovecot', '$Junk', 'Examples') {
+for my $text ('plain-mh', 'sylpheed', 'claws', 'thunderbird', 'maildir', '--retry', 'Dovecot', '$Junk', 'Examples') {
     like($help, qr/\Q$text\E/, "help includes $text");
 }
 ok(!-e "$root/Maildir", 'help creates no default destination');
 
 for my $case (
     ['missing source', qr/Usage/i],
+    ['missing destination', qr/Usage/i, $src],
+    ['unknown target', qr/Unknown target/i, '--target=bogus', $src, $dst],
     ['missing directory', qr/doesn.t exist/i, "$root/absent", $dst],
     ['unknown option', qr/Unknown option/i, '--bogus', $src, $dst],
     ['unknown mode', qr/Unknown mode/i, '--mode=bogus', $src, $dst],

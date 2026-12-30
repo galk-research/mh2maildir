@@ -1,0 +1,1334 @@
+#!/usr/bin/perl
+#
+# Copyright © 2004 Vincent Untz <vincent vuntz.net>
+# 
+# This software is available under the GPL
+# http://www.gnu.org/licenses/gpl.txt
+# 
+# Originally based on http://rslomkow.org/Pretender/scripts/mh2Maildir
+# which is released under the GPL and is:
+# Copyright Robin * Slomkowski, 2003
+#
+# The convert_dirname function is based on the imap_utf7_encode_local function
+# from Squirrelmail. The encodeBASE64 is based on the function of the same
+# name from Squirrelmail.
+# Squirrelmail is released under the GPL and is:
+# Copyright (C) The SquirrelMail Project Team
+
+# Useful reference for maildir:
+# http://www.courier-mta.org/maildir.html
+
+use strict;
+use Date::Parse;
+use Sys::Hostname;
+use Getopt::Long qw(GetOptions);
+use Fcntl qw(:DEFAULT :flock O_NOFOLLOW O_DIRECTORY);
+use Errno qw(EEXIST);
+
+my $mode = 'plain-mh';
+use warnings;
+use Cwd qw(abs_path);
+use File::Basename qw(dirname basename);
+use File::Path qw(remove_tree);
+use JSON::PP;
+use Digest::SHA qw(sha256_hex);
+use Encode qw(decode FB_CROAK);
+use IO::Handle;
+use POSIX ();
+
+my $JSON = JSON::PP->new->ascii->canonical;
+my ($SRC, $DST, $STATE, $LOG, $LOCK, $manifest, $target, $retry);
+my @command = ($0, @ARGV);
+my %total = map { $_ => 0 } qw(attempted converted skipped failed empty bytes);
+my $sequence = 0;
+my $tx;
+
+unless (caller) {
+    my $code;
+    eval { $code = run_conversion(); 1 } or do {
+        my $error = $@ || "unknown error\n";
+        $error = "Fatal: $error" unless $error =~ /^Fatal:/;
+        print STDERR $error;
+        if ($LOG) { print {$LOG} $error; $LOG->flush; }
+        $code = 2;
+    };
+    if ($LOG) {
+        $LOG->flush && $LOG->sync && close($LOG) or $code = 2;
+    }
+    exit $code;
+}
+
+sub out {
+    my ($text) = @_;
+    print STDOUT "$text\n" or die "cannot write stdout: $!\n";
+    print {$LOG} "$text\n" or die "cannot write conversion.log: $!\n" if $LOG;
+}
+sub warning {
+    my ($text) = @_;
+    $text =~ s/\n\z//;
+    $text = "WARN: $text" unless $text =~ /^WARN:/;
+    print STDERR "$text\n" or die "cannot write stderr: $!\n";
+    print {$LOG} "$text\n" or die "cannot write conversion.log: $!\n" if $LOG;
+}
+sub shown { return $JSON->encode($_[0]); }
+sub put {
+    my ($fh, $bytes) = @_;
+    print {$fh} $bytes or die "destination write failed: $!\n";
+}
+sub sync_close {
+    my ($fh) = @_;
+    $fh->flush && $fh->sync or die "destination flush/sync failed: $!\n";
+    close($fh) or die "destination close failed: $!\n";
+}
+sub sync_dir {
+    my ($path) = @_;
+    sysopen(my $fh, $path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        or die "cannot open directory for sync $path: $!\n";
+    $fh->sync or die "cannot sync directory $path: $!\n";
+    close($fh) or die "cannot close directory $path: $!\n";
+}
+sub safe_components {
+    my ($root, $relative, $allow_missing) = @_;
+    die "unsafe relative path\n" if !defined($relative) || $relative =~ m{\A/|\x00}
+        || grep { $_ eq '.' || $_ eq '..' || $_ eq '' } split m{/}, $relative, -1;
+    my $path = $root;
+    for my $part (split m{/}, $relative) {
+        $path .= "/$part";
+        die "unsafe symlink: " . shown($path) . "\n" if -l $path;
+        die "missing path: " . shown($path) . "\n" if !$allow_missing && !-e $path;
+    }
+    return $path;
+}
+sub destination { return safe_components($DST, $_[0], 1); }
+sub directory {
+    my ($path) = @_;
+    return if -d $path && !-l $path;
+    die "unsafe directory $path\n" if -e $path || -l $path;
+    directory(dirname($path));
+    mkdir($path, 0700) or die "cannot create directory $path: $!\n";
+    sync_dir(dirname($path));
+}
+sub new_file {
+    my ($path) = @_;
+    sysopen(my $fh, $path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600)
+        or die "cannot create $path: $!\n";
+    binmode($fh);
+    return $fh;
+}
+sub read_file_handle {
+    my ($path) = @_;
+    sysopen(my $fh, $path, O_RDONLY | O_NOFOLLOW)
+        or die "cannot read $path: $!\n";
+    -f $fh or die "not a regular file: $path\n";
+    binmode($fh);
+    return $fh;
+}
+sub bytes_copy {
+    my ($in, $out, $limit) = @_;
+    while (!defined($limit) || $limit > 0) {
+        my $n = read($in, my $buf, defined($limit) && $limit < 65536 ? $limit : 65536);
+        defined($n) or die "read failed: $!\n";
+        last unless $n;
+        put($out, $buf);
+        $limit -= $n if defined $limit;
+    }
+    die "unexpected end of file\n" if defined($limit) && $limit;
+}
+sub atomic_json {
+    my ($path, $value) = @_;
+    my $tmp = "$path.next";
+    unlink($tmp) or die "cannot remove stale temporary $tmp: $!\n" if -e $tmp || -l $tmp;
+    my $fh = new_file($tmp);
+    put($fh, $JSON->encode($value) . "\n");
+    sync_close($fh);
+    rename($tmp, $path) or die "cannot publish $path: $!\n";
+    sync_dir(dirname($path));
+}
+# JSON paths encode filesystem octets as U+0000..U+00FF, reversibly even
+# when a filename is not UTF-8. Restore byte strings after JSON decoding.
+sub byte_values {
+    my ($value) = @_;
+    if (ref($value) eq 'HASH') {
+        return {map { (byte_values($_), byte_values($value->{$_})) } keys %$value};
+    }
+    if (ref($value) eq 'ARRAY') { return [map { byte_values($_) } @$value]; }
+    if (defined($value) && !ref($value)) {
+        utf8::downgrade($value, 1) or die "JSON path/value is not a byte string\n";
+    }
+    return $value;
+}
+sub json_read {
+    my ($path) = @_;
+    my $fh = read_file_handle($path);
+    local $/;
+    my $bytes = <$fh>;
+    close($fh) or die "cannot close $path: $!\n";
+    my $obj = eval { byte_values($JSON->decode($bytes)) };
+    die "invalid JSON state in $path\n" if $@ || ref($obj) ne 'HASH';
+    return $obj;
+}
+sub rows {
+    my ($path, $callback) = @_;
+    my $fh = read_file_handle($path);
+    while (1) {
+        local $! = 0;
+        my $line = <$fh>;
+        if (!defined $line) { die "cannot read $path: $!\n" if $!; last; }
+        my $row = eval { byte_values($JSON->decode($line)) };
+        die "invalid JSON Lines record in $path\n" if $@ || ref($row) ne 'HASH';
+        $callback->($row);
+    }
+    close($fh) or die "cannot close $path: $!\n";
+}
+sub row { put($_[0], $JSON->encode($_[1]) . "\n"); }
+sub identity {
+    my ($path, $limit) = @_;
+    my $fh = read_file_handle($path);
+    my @st = stat($fh);
+    my $sha = Digest::SHA->new(256);
+    my $left = defined($limit) ? $limit : $st[7];
+    while ($left) {
+        my $n = read($fh, my $buf, $left < 65536 ? $left : 65536);
+        defined($n) && $n > 0 or die "cannot hash $path: $!\n";
+        $sha->add($buf); $left -= $n;
+    }
+    close($fh) or die "cannot close $path: $!\n";
+    return {dev => $st[0], ino => $st[1], size => defined($limit) ? $limit : $st[7],
+            mtime => $st[9], sha => $sha->hexdigest};
+}
+sub same_identity {
+    my ($path, $expected, $prefix) = @_;
+    my $got = identity($path, $prefix ? $expected->{size} : undef);
+    for my $key (qw(dev ino size sha)) {
+        die "unexpected external change to " . shown($path) . " ($key)\n"
+            if "$got->{$key}" ne "$expected->{$key}";
+    }
+}
+sub each_entry {
+    my ($path, $callback) = @_;
+    opendir(my $dh, $path) or die "cannot traverse " . shown($path) . ": $!\n";
+    while (1) {
+        local $! = 0;
+        my $name = readdir($dh);
+        if (!defined $name) { die "directory read failed: $!\n" if $!; last; }
+        next if $name eq '.' || $name eq '..';
+        $callback->($name);
+    }
+    closedir($dh) or die "directory close failed: $!\n";
+}
+sub clean_private {
+    my ($path) = @_;
+    return unless -e $path;
+    die "unsafe private directory $path\n" if -l $path || !-d $path;
+    remove_tree($path, {error => \my $errors});
+    die "cannot clean private staging\n" if @$errors;
+    sync_dir(dirname($path));
+}
+sub fault {
+    my ($point) = @_;
+    # Deterministic crash injection for synthetic regression tests only.
+    return unless ($ENV{MH2MAIL_TEST_FAULT} // '') eq $point;
+    POSIX::_exit(86);
+}
+
+sub run_conversion {
+    my ($help, $option_mode, $option_target);
+    Getopt::Long::Configure('no_auto_abbrev', 'no_ignore_case');
+    GetOptions('mode=s' => \$option_mode, 'target=s' => \$option_target,
+               'retry' => \$retry, 'help' => \$help) or usage(2);
+    usage(0) if $help;
+    usage(2) unless @ARGV == 2;
+    die "Unknown mode '$option_mode'.\n" if defined($option_mode)
+        && $option_mode !~ /\A(?:plain-mh|sylpheed|claws)\z/;
+    die "Unknown target '$option_target'.\n" if defined($option_target)
+        && $option_target !~ /\A(?:maildir|thunderbird)\z/;
+    my ($source, $dest) = @ARGV;
+    die "Source directory doesn't exist.\n" unless -d $source;
+    die "Destination directory must not be empty.\n" unless length $dest;
+    $SRC = abs_path($source);
+    $dest =~ s{/+\z}{} unless $dest eq '/';
+    $DST = -e $dest ? abs_path($dest) : do {
+        my $parent = abs_path(dirname($dest));
+        die "destination parent doesn't exist\n" unless defined $parent;
+        ($parent eq '/' ? '/' : "$parent/") . basename($dest);
+    };
+    die "source and destination overlap\n" if $SRC eq '/' || $DST eq '/' || $SRC eq $DST
+        || index("$SRC/", "$DST/") == 0 || index("$DST/", "$SRC/") == 0;
+    die "symlink source or destination root is unsafe\n" if -l $source || -l $dest;
+    directory($DST);
+    my $lock_path = destination('.conversion.lock');
+    sysopen($LOCK, $lock_path, O_RDWR | O_CREAT | O_NOFOLLOW, 0600)
+        or die "cannot open destination lock: $!\n";
+    flock($LOCK, LOCK_EX | LOCK_NB) or die "another writer holds the destination lock\n";
+    $STATE = destination('.conversion');
+    $target = $option_target // 'thunderbird';
+    $mode = $option_mode // 'plain-mh';
+    if (-f "$STATE/manifest.json") {
+        $manifest = json_read(destination('.conversion/manifest.json'));
+        die "unsupported state version\n" unless $manifest->{version} == 1;
+        die "source/destination mismatch\n" unless $manifest->{source} eq $SRC && $manifest->{destination} eq $DST;
+        die "input mode mismatch\n" if defined($option_mode) && $option_mode ne $manifest->{mode};
+        die "target mismatch\n" if defined($option_target) && $option_target ne $manifest->{target};
+        ($mode, $target) = @{$manifest}{qw(mode target)};
+    } else {
+        die "retry requires an existing conversion\n" if $retry;
+        # Fresh Maildir may contain metadata-only mailboxes, never messages.
+        validate_fresh($DST, '');
+        directory($STATE);
+        directory("$STATE/folders");
+        $manifest = {version => 1, source => $SRC, destination => $DST,
+                     mode => $mode, target => $target, status => 'running'};
+        atomic_json("$STATE/manifest.json", $manifest);
+    }
+    sysopen($LOG, destination('conversion.log'), O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW, 0600)
+        or die "cannot open conversion.log: $!\n";
+    $LOG->autoflush(1);
+    put($LOG, 'Command: ' . join(' ', map { shown($_) } @command) . "\n");
+    local $SIG{__WARN__} = sub { warning(join('', @_)); };
+    recover();
+    verify_export();
+    if ($retry) {
+        die "retry requires a completed full pass\n" unless $manifest->{status} eq 'complete';
+        run_retry();
+    } else {
+        die "export is already complete; use --retry for logged failures\n" if $manifest->{status} eq 'complete';
+        my %active;
+        walk_folder('', \%active);
+        $manifest->{status} = 'complete';
+        atomic_json("$STATE/manifest.json", $manifest);
+    }
+    my $remaining = rebuild_logs();
+    out('TOTAL: ' . join(' ', map { "$_=$total{$_}" } qw(attempted converted skipped failed empty bytes))
+        . " remaining=$remaining");
+    if (!$remaining) {
+        out($target eq 'thunderbird'
+            ? "READY: Copy only $DST/mailboxes/ into Thunderbird's mbox-based Local Folders after retries finish."
+            : "READY: Maildir export at $DST; keep it unchanged until retries finish.");
+    }
+    return $remaining ? 1 : 0;
+}
+
+sub validate_fresh {
+    my ($path, $rel) = @_;
+    each_entry($path, sub {
+        my ($name) = @_;
+        return if !$rel && $name eq '.conversion.lock';
+        my $p = "$path/$name";
+        die "fresh destination contains unrelated files\n" if $target ne 'maildir' || -l $p;
+        if (-d $p && ((!$rel && $name =~ /^\./ && $name ne '.conversion')
+                || ($rel !~ m{/} && $name =~ /\A(?:tmp|new|cur)\z/))) {
+            validate_fresh($p, length($rel) ? "$rel/$name" : $name);
+        } elsif (-f $p && $rel !~ m{/} && length($rel)
+                && $name =~ /\A(?:dovecot-keywords|dovecot-uidlist)\z/) {
+            return;
+        } else { die "fresh destination contains unrelated files\n"; }
+    });
+}
+
+# Escape unsafe bytes and reserved suffixes. Stable suffixes on names with
+# uppercase or non-ASCII bytes prevent case-folding/normalization collisions
+# without depending on readdir order; simple lowercase names stay unchanged.
+sub thunder_name {
+    my ($name) = @_;
+    my $original = $name;
+    my $unicode = eval { decode('UTF-8', $name, FB_CROAK) };
+    if ($@) { $name = join('', map { sprintf('%%%02X', ord($_)) } split //, $original); }
+    else {
+        $name = $original;
+        $name =~ s/([%\x00-\x1f\x7f<>:"\\|?*~])/sprintf('%%%02X', ord($1))/ge;
+        $name =~ s/\./%2E/g if $name =~ /(?:\.sbd|\.msf|\.)\z/i || $name =~ /^\./;
+        $name .= '~' . substr(sha256_hex($original), 0, 16) if $original =~ /[A-Z\x80-\xff]/;
+        $name = '%' . unpack('H*', $original) if $original =~ /\A(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|\z)/i;
+    }
+    if (length($name) > 190) {
+        my $prefix = substr($name, 0, 120);
+        # Do not cut a UTF-8 sequence in half when shortening a component.
+        while (length($prefix)) {
+            my $copy = $prefix;
+            last if eval { decode('UTF-8', $copy, FB_CROAK); 1 };
+            chop $prefix;
+        }
+        $name = $prefix . '~' . sha256_hex($original);
+    }
+    return $name;
+}
+sub folder_map {
+    my ($rel) = @_;
+    if ($target eq 'maildir') {
+        return '.' . join('.', map { convert_dirname($_) } (basename($SRC), split(m{/}, $rel)));
+    }
+    return 'mailboxes/MH Root' unless length $rel;
+    return 'mailboxes/' . join('.sbd/', map { thunder_name($_) } split m{/}, $rel);
+}
+sub folder_id { return sha256_hex($_[0]); }
+sub folder_record { return "$STATE/folders/" . folder_id($_[0]) . '.json'; }
+sub source_folder {
+    return $SRC unless length $_[0];
+    return safe_components($SRC, $_[0], 0);
+}
+sub walk_folder {
+    my ($rel, $active) = @_;
+    my $source = source_folder($rel);
+    my @st = stat($source);
+    my $id = "$st[0]:$st[1]";
+    if ($active->{$id}) { warning('skipped directory cycle ' . shown($rel)); return; }
+    local $active->{$id} = 1;
+    process_folder($rel, undef) unless -f folder_record($rel);
+    each_entry($source, sub {
+        my ($name) = @_;
+        return if -l "$source/$name";
+        return unless -d "$source/$name";
+        walk_folder(length($rel) ? "$rel/$name" : $name, $active);
+    });
+}
+
+# Normalize line endings in bounded pieces; a piece can end in the middle of
+# an arbitrarily long physical line. CRLF split over reads is handled here.
+sub piece {
+    my ($r) = @_;
+    while (1) {
+        if (length $r->{buf}) {
+            my $at = index($r->{buf}, "\n");
+            return (substr($r->{buf}, 0, $at + 1, ''), 1) if $at >= 0;
+            return (substr($r->{buf}, 0, length($r->{buf}), ''), 0);
+        }
+        return if $r->{eof};
+        my $n = read($r->{fh}, my $buf, 65536);
+        defined($n) or die "staged message read failed: $!\n";
+        if (!$n) { $r->{eof} = 1; $r->{buf} = $r->{cr} ? "\n" : ''; $r->{cr} = 0; next; }
+        if ($r->{cr}) { $buf =~ s/^\n//; $buf = "\n$buf"; $r->{cr} = 0; }
+        $r->{cr} = ($buf =~ s/\r\z//) ? 1 : 0;
+        $buf =~ s/\r\n?/\n/g;
+        $r->{buf} = $buf;
+    }
+}
+sub source_error { die bless({reason => $_[0]}, 'MHSourceError'); }
+sub spool_source {
+    my ($rel, $path) = @_;
+    my $source;
+    eval { $source = safe_components($SRC, $rel, 0); 1 }
+        or source_error('missing or unsafe source path');
+    sysopen(my $in, $source, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        or source_error("cannot open source: $!");
+    -f $in or source_error('source is not a regular file');
+    my @before = stat($in);
+    my $out = new_file($path);
+    my $size = 0;
+    while (1) {
+        my $n = read($in, my $buf, 65536);
+        defined($n) or source_error("source read failed: $!");
+        last unless $n;
+        put($out, $buf); $size += $n;
+        source_error('injected source read failure after partial copy') if ($ENV{MH2MAIL_TEST_READ_ERROR} // '') eq $rel;
+    }
+    my @after = stat($in);
+    close($in) or source_error("source close failed: $!");
+    close($out) or die "cannot close staged source: $!\n";
+    source_error('source changed while reading') if $before[7] != $size || $after[7] != $size
+        || $before[9] != $after[9] || $before[10] != $after[10];
+    return ($size, $before[9]);
+}
+sub parse_headers {
+    my ($raw, $headers, $keys) = @_;
+    my $in = read_file_handle($raw);
+    my $r = {fh => $in, buf => '', cr => 0};
+    my $hout = new_file($headers);
+    my $kout = new_file($keys);
+    my ($fields, $line_start, $name_pending, $drop, $is_keys, $received) = (0, 1, 0, 0, 0, 0);
+    my ($tail, $field_name) = ('', '');
+    my $emitted_newline = 1;
+    my %info = (replied => 0);
+    while (1) {
+        my ($part, $end) = piece($r);
+        last unless defined $part;
+        if ($line_start) {
+            last if $part eq "\n";
+            if ($part =~ /^[ \t]/) {
+                source_error('orphan header continuation') unless $fields;
+                $name_pending = 0;
+            } else {
+                $name_pending = 1; $field_name = ''; $drop = 0; $is_keys = 0; $received = 0;
+            }
+            $tail = '';
+        }
+        if ($name_pending) {
+            my ($name, $colon) = $part =~ /\A([^:]*)(:?)/;
+            source_error('malformed header field name or missing colon') if $name =~ /[^!-9;-~]/;
+            $field_name .= $name if length($field_name) < 128;
+            if (length $colon) {
+                source_error('empty header field name') unless length $field_name;
+                $fields++; $name_pending = 0;
+                my $lower = lc $field_name;
+                $drop = $lower =~ /\A(?:x-mozilla-status2?|x-mozilla-keys|content-length)\z/;
+                $is_keys = $lower eq 'x-mozilla-keys';
+                $received = $lower eq 'received';
+                $info{replied} = 1 if $lower eq 'replied';
+            } elsif ($end) { source_error('header field has no colon'); }
+        }
+        if ($received) {
+            my $scan = $tail . $part;
+            while ($scan =~ /(\w{3},\s+\d{1,2}\s+\w{3}\s+\d{4}\s+\d+:\d+:\d+\s+[+-]\d{4})/g) {
+                my $time = str2time($1);
+                $info{time} = $time if defined($time) && (!defined($info{time}) || $time > $info{time});
+            }
+            $tail = substr($scan, -256);
+        }
+        if ($is_keys) {
+            my $value = $part;
+            $value =~ s/\A[^:]*:// if $line_start && $part !~ /^[ \t]/;
+            $value =~ s/[\r\n\t]/ /g;
+            put($kout, $value);
+        }
+        unless ($drop) { put($hout, $part); $emitted_newline = $end; }
+        $line_start = $end;
+    }
+    source_error('no valid header fields') unless $fields;
+    source_error('header field has no colon') if $name_pending;
+    put($hout, "\n") unless $emitted_newline;
+    close($hout) && close($kout) or die "cannot close header staging: $!\n";
+    return (\%info, $r);
+}
+sub metadata {
+    my ($file, $headers, $marks) = @_;
+    my $number = $file; $number =~ s/^,//;
+    my $info = { %$headers, msgcount => $number, host => hostname,
+        new => 0, read => 1, marked => 0, forwarded => 0,
+        deleted => ($file =~ /^,/) ? 1 : 0, spam => 0 };
+    if (defined($marks) && exists $marks->{$number}) {
+        my $bits = $marks->{$number};
+        for my $pair ([new=>0], [marked=>2], [deleted=>3], [replied=>4], [forwarded=>5]) {
+            $info->{$pair->[0]} = ($bits & (1 << $pair->[1])) ? 1 : 0;
+        }
+        $info->{read} = ($bits & 2) ? 0 : 1;
+        $info->{spam} = ($mode eq 'claws' && ($bits & 8192)) ? 1 : 0;
+    } else {
+        warning('selected mark file has no entry for message ' . $number . '; using plain-MH inference for this message.') if defined $marks;
+        $info->{host} .= 'del' if $info->{deleted};
+    }
+    return $info;
+}
+sub arrows {
+    my ($out, $count) = @_;
+    while ($count > 0) { my $n = $count > 65536 ? 65536 : $count; put($out, '>' x $n); $count -= $n; }
+}
+sub body_copy {
+    my ($r, $out) = @_;
+    my ($count, $prefix, $bol, $body, $last_nl) = (0, '', 1, 0, 1);
+    while (1) {
+        my ($part, $end) = piece($r);
+        last unless defined $part;
+        $body += length $part;
+        $last_nl = $end;
+        next unless $out;
+        if ($bol) {
+            if (!length($prefix)) {
+                $part =~ s/\A(>*)//; $count += length($1);
+            }
+            while (length($part) && length($prefix) < 5) {
+                $prefix .= substr($part, 0, 1, '');
+                last if index('From ', $prefix) != 0;
+            }
+            if (length($prefix) == 5 || index('From ', $prefix) != 0 || $end) {
+                arrows($out, $count + ($prefix eq 'From ' ? 1 : 0));
+                put($out, $prefix); $prefix = ''; $count = 0; $bol = 0;
+            }
+        }
+        put($out, $part) if length $part;
+        $bol = 1 if $end;
+    }
+    if ($out) {
+        arrows($out, $count); put($out, $prefix);
+        put($out, "\n") if $body && !$last_nl;
+        put($out, "\n");
+    }
+    close($r->{fh}) or die "cannot close message staging: $!\n";
+    return $body;
+}
+sub envelope {
+    my @t = gmtime($_[0]);
+    my @days = qw(Sun Mon Tue Wed Thu Fri Sat);
+    my @months = qw(Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec);
+    return sprintf("From - %s %s %2d %02d:%02d:%02d %04d\n", $days[$t[6]], $months[$t[4]], $t[3], $t[2], $t[1], $t[0], $t[5]+1900);
+}
+
+sub mark_table {
+    my ($rel) = @_;
+    return undef if $mode eq 'plain-mh';
+    my $path = (length($rel) ? safe_components($SRC, $rel, 1) : $SRC) . ($mode eq 'claws' ? '/.claws_mark' : '/.sylpheed_mark');
+    if (-l $path || !-f $path) {
+        warning(shown($path) . ' is absent or unsafe; using plain-MH inference for this folder.');
+        return undef;
+    }
+    return read_mark_file($path, $mode);
+}
+sub tx_save {
+    my %saved = %$tx;
+    delete $saved{uidlock_handle};
+    atomic_json("$STATE/tx/journal.json", \%saved);
+}
+sub mbox_target {
+    my ($box) = @_;
+    return $tx->{mboxes}{$box} if exists $tx->{mboxes}{$box};
+    my $path = destination($box);
+    directory(dirname($path));
+    my $base = -e $path ? identity($path) : undef;
+    die "unexpected existing mailbox " . shown($box) . "\n" if !$retry && $base;
+    my $delta = '.conversion/tx/stage/mbox-' . scalar(keys %{$tx->{mboxes}});
+    my $fh = new_file(destination($delta));
+    close($fh) or die "cannot create mbox staging: $!\n";
+    my $entry = {path => $box, delta => $delta, base => $base};
+    $tx->{mboxes}{$box} = $entry;
+    tx_save();
+    return $entry;
+}
+sub deleted_box {
+    my ($normal) = @_;
+    $normal =~ s{\Amailboxes/}{mailboxes/Recovered Deleted.sbd/};
+    return $normal;
+}
+sub add_operation {
+    my ($ops, $stage, $final, $replace, $base) = @_;
+    my $entry = {stage => $stage, final => $final, identity => identity(destination($stage)),
+                 replace => $replace ? 1 : 0, base => $base};
+    row($ops, $entry);
+    return $entry->{identity};
+}
+sub prepare_junk {
+    my ($box, $ops) = @_;
+    return $tx->{junk} if defined $tx->{junk};
+    my $path = destination($box);
+    my $uid = "$path/dovecot-uidlist";
+    if (-e $uid) {
+        sysopen(my $fh, $uid, O_RDWR | O_NOFOLLOW) or die "cannot open uidlist: $!\n";
+        flock($fh, LOCK_EX) or die "cannot lock uidlist: $!\n";
+        $tx->{uidlock_handle} = $fh; # removed before serializing the journal
+    }
+    my $stagedir = "$STATE/tx/keywords";
+    directory($stagedir);
+    my $key = "$path/dovecot-keywords";
+    my $base;
+    if (-e $key) {
+        $base = identity($key);
+        my $in = read_file_handle($key);
+        my $out = new_file("$stagedir/dovecot-keywords");
+        bytes_copy($in, $out); close($in); sync_close($out);
+    }
+    my $flag = ensure_junk_keyword($stagedir);
+    my $stage = '.conversion/tx/keywords/dovecot-keywords';
+    my $new = identity(destination($stage));
+    if (!$base || $base->{sha} ne $new->{sha}) {
+        my $fh = read_file_handle(destination($stage)); $fh->sync or die "keyword sync failed: $!\n"; close($fh);
+        add_operation($ops, $stage, "$box/dovecot-keywords", 1, $base);
+    }
+    $tx->{junk} = $flag;
+    return $flag;
+}
+sub process_folder {
+    my ($rel, $queue) = @_;
+    my $fid = folder_id($rel);
+    my $box = folder_map($rel);
+    my $old = -f folder_record($rel) ? json_read(folder_record($rel)) : undef;
+    $box = $old->{box} if $old;
+    directory("$STATE/tx"); directory("$STATE/tx/stage"); directory("$STATE/tx/work");
+    $tx = {folder => $rel, id => $fid, box => $box, mboxes => {}, phase => 'preparing'};
+    tx_save();
+    my $ops = new_file("$STATE/tx/ops.jsonl");
+    my $outcomes = new_file("$STATE/tx/outcomes.jsonl");
+    my %counts = map { $_ => 0 } qw(attempted converted skipped failed empty bytes);
+    if ($target eq 'maildir') {
+        maildirmake(destination($box));
+    } else {
+        mbox_target($box);
+        mbox_target(deleted_box($box));
+        mbox_target('mailboxes/Recovered Deleted') unless length $rel;
+    }
+    my $marks = mark_table($rel);
+    if ($queue) {
+        rows("$STATE/folders/$fid.jsonl", sub {
+            my ($row) = @_;
+            my $key = sha256_hex($row->{path});
+            row($outcomes, $row) unless -e "$STATE/queue/seen/$key";
+        });
+    }
+    my %handles;
+    my $convert = sub {
+        my ($file, $previous) = @_;
+        my $path = length($rel) ? "$rel/$file" : $file;
+        $counts{attempted}++;
+        my $result;
+        my $ok = eval {
+            $result = convert_message($path, $file, $marks, $box, $ops, \%handles, \%counts);
+            1;
+        };
+        if (!$ok) {
+            my $error = $@;
+            die $error unless ref($error) eq 'MHSourceError';
+            warning(shown($path) . ': ' . $error->{reason});
+            $result = {path => $path, outcome => 'failed', reason => $error->{reason}};
+            $counts{failed}++;
+        }
+        if ($previous && $result->{outcome} eq 'skipped') {
+            $result = {path => $path, outcome => 'failed', reason => 'zero-byte file on retry; prior failure remains pending'};
+        }
+        row($outcomes, $result);
+        each_entry("$STATE/tx/work", sub {
+            my ($name) = @_;
+            unlink("$STATE/tx/work/$name") or die "cannot discard message staging: $!\n";
+        });
+        out('PROGRESS: folder=' . shown($rel) . ' attempted=' . $counts{attempted} . ' bytes=' . $counts{bytes})
+            if $counts{attempted} % 1000 == 0;
+    };
+    if ($queue) {
+        rows($queue, sub { my ($row) = @_; $convert->(basename($row->{path}), $row); });
+    } else {
+        my $source = source_folder($rel);
+        each_entry($source, sub {
+            my ($name) = @_;
+            if (-l "$source/$name") { warning('skipped symlink ' . shown(length($rel) ? "$rel/$name" : $name)); return; }
+            return unless $name =~ /\A,?\d+\z/;
+            return if -d "$source/$name";
+            $convert->($name, undef);
+        });
+    }
+    sync_close($_) for values %handles;
+    sync_close($ops); sync_close($outcomes);
+    my $uidlock = delete $tx->{uidlock_handle};
+    delete $tx->{junk};
+    # All deltas are complete before touching an existing mbox. The durable
+    # journal allows recovery to compare even a partially appended suffix.
+    for my $entry (values %{$tx->{mboxes}}) {
+        $entry->{delta_identity} = identity(destination($entry->{delta}));
+        my $fh = read_file_handle(destination($entry->{delta})); $fh->sync or die "mbox sync failed: $!\n"; close($fh);
+    }
+    $tx->{phase} = 'appending'; tx_save();
+    fault('before_append');
+    for my $entry (values %{$tx->{mboxes}}) {
+        if ($entry->{base}) {
+            my $path = destination($entry->{path});
+            same_identity($path, $entry->{base});
+            sysopen(my $out, $path, O_WRONLY | O_APPEND | O_NOFOLLOW) or die "cannot append mbox: $!\n";
+            my $in = read_file_handle(destination($entry->{delta}));
+            if (($ENV{MH2MAIL_TEST_FAULT} // '') eq 'partial_append' && $entry->{delta_identity}{size}) {
+                bytes_copy($in, $out, 1); sync_close($out); fault('partial_append');
+            }
+            bytes_copy($in, $out); close($in); sync_close($out);
+            $entry->{final_identity} = identity($path);
+        } else {
+            $entry->{final_identity} = $entry->{delta_identity};
+        }
+    }
+    tx_save();
+    fault('after_append');
+    my %stored_boxes = map { $_ => $tx->{mboxes}{$_}{final_identity} } keys %{$tx->{mboxes}};
+    my $record = {folder => $rel, box => $box, mboxes => \%stored_boxes};
+    if ($target eq 'maildir') {
+        my $key = destination("$box/dovecot-keywords");
+        $record->{keywords} = identity($key) if -f $key;
+        rows("$STATE/tx/ops.jsonl", sub {
+            my ($op) = @_;
+            $record->{keywords} = $op->{identity} if $op->{final} eq "$box/dovecot-keywords";
+        });
+    }
+    atomic_json("$STATE/tx/folder.json", $record);
+    $tx->{outcomes_identity} = identity("$STATE/tx/outcomes.jsonl");
+    $tx->{folder_identity} = identity("$STATE/tx/folder.json");
+    tx_save();
+    sync_dir("$STATE/tx/stage");
+    sync_dir("$STATE/tx/keywords") if -d "$STATE/tx/keywords";
+    fault('before_commit');
+    atomic_json("$STATE/tx/commit.json", {committed => 1});
+    fault('after_commit');
+    publish_transaction();
+    close($uidlock) if $uidlock;
+    $total{$_} += $counts{$_} for keys %counts;
+    out('FOLDER: ' . shown($rel) . ' ' . join(' ', map { "$_=$counts{$_}" } qw(attempted converted skipped failed empty bytes)));
+}
+
+sub convert_message {
+    my ($path, $file, $marks, $box, $ops, $handles, $counts) = @_;
+    my $work = "$STATE/tx/work";
+    my ($size, $mtime) = spool_source($path, "$work/raw");
+    $counts->{bytes} += $size;
+    if (!$size) {
+        warning(shown($path) . ': zero-byte file skipped');
+        $counts->{skipped}++;
+        return {path => $path, outcome => 'skipped'};
+    }
+    my ($header, $reader) = parse_headers("$work/raw", "$work/headers", "$work/keys");
+    if (!defined $header->{time}) {
+        warning(shown($path) . ': no valid delivery timestamp; using source mtime');
+        $header->{time} = $mtime;
+    }
+    my $info = metadata($file, $header, $marks);
+    my ($body, $output, $identity);
+    if ($target eq 'maildir') {
+        $body = body_copy($reader, undef);
+        my $junk = $info->{spam} ? prepare_junk($box, $ops) : undef;
+        my $flags = maildir_flags($info, $junk);
+        my $subdir = $info->{new} ? 'new' : 'cur';
+        my $base = sprintf('%d.%d_%d.%s', $info->{time}, $$, $info->{msgcount}, $info->{host});
+        # A transaction serial keeps 1 and ,1 distinct even with one mark record.
+        $output = "$box/$subdir/$base." . (++$sequence) . ":2,$flags";
+        die "Maildir name collision\n" if -e destination($output);
+        my $stage = '.conversion/tx/stage/message-' . $sequence;
+        rename("$work/raw", destination($stage)) or die "cannot stage Maildir message: $!\n";
+        utime($info->{time}, $info->{time}, destination($stage)) == 1 or die "cannot set timestamp: $!\n";
+        my $fh = read_file_handle(destination($stage)); $fh->sync or die "message sync failed: $!\n"; close($fh);
+        $identity = add_operation($ops, $stage, $output, 0, undef);
+    } else {
+        $output = $info->{deleted} ? deleted_box($box) : $box;
+        my $entry = $tx->{mboxes}{$output};
+        my $record = new_file("$work/record");
+        put($record, envelope($info->{time}));
+        my $flags = ($info->{read} ? 1 : 0) | ($info->{replied} ? 2 : 0)
+                  | ($info->{marked} ? 4 : 0) | ($info->{forwarded} ? 4096 : 0);
+        put($record, sprintf("X-Mozilla-Status: %04X\nX-Mozilla-Status2: 00000000\nX-Mozilla-Keys:", $flags));
+        my $keys = read_file_handle("$work/keys"); bytes_copy($keys, $record); close($keys);
+        # A documented custom tag is durable even when native junk scoring is
+        # not reconstructed from X-Mozilla-Keys by Thunderbird.
+        put($record, ' $Junk mh2mail-junk') if $info->{spam};
+        put($record, "\n");
+        my $headers = read_file_handle("$work/headers"); bytes_copy($headers, $record); close($headers);
+        put($record, "\n");
+        $body = body_copy($reader, $record);
+        close($record) or die "cannot close staged record: $!\n";
+        if (!$handles->{$output}) {
+            sysopen(my $fh, destination($entry->{delta}), O_WRONLY | O_APPEND | O_NOFOLLOW)
+                or die "cannot open mbox staging: $!\n";
+            $handles->{$output} = $fh;
+        }
+        my $in = read_file_handle("$work/record"); bytes_copy($in, $handles->{$output}); close($in);
+    }
+    $counts->{converted}++;
+    $counts->{empty}++ unless $body;
+    return {path => $path, outcome => 'converted', empty => $body ? 0 : 1,
+            output => $output, ($identity ? (identity => $identity) : ())};
+}
+sub publish_link {
+    my ($stage, $final, $expected, $replace, $base) = @_;
+    my $src = destination($stage);
+    my $dst = destination($final);
+    same_identity($src, $expected);
+    directory(dirname($dst));
+    if (-e $dst) {
+        my @st = stat($dst);
+        return if $st[0] == $expected->{dev} && $st[1] == $expected->{ino};
+        die "publication would overwrite an unexpected file\n" unless $replace && $base;
+        same_identity($dst, $base);
+    } elsif ($base) { die "expected file disappeared before publication\n"; }
+    if ($replace) {
+        my $tmp = "$dst.publish";
+        if (-e $tmp) { same_identity($tmp, $expected); unlink($tmp) or die "cannot clean publication link: $!\n"; }
+        link($src, $tmp) or die "cannot stage publication: $!\n";
+        rename($tmp, $dst) or die "cannot publish replacement: $!\n";
+    } else {
+        link($src, $dst) or die "cannot publish without overwrite: $!\n";
+    }
+    sync_dir(dirname($dst));
+}
+sub publish_state {
+    my ($stage, $final, $expected) = @_;
+    my $src = destination($stage); my $dst = destination($final);
+    same_identity($src, $expected);
+    my $tmp = "$dst.publish";
+    unlink($tmp) or die "cannot remove stale state publication: $!\n" if -e $tmp;
+    link($src, $tmp) or die "cannot link staged state: $!\n";
+    rename($tmp, $dst) or die "cannot publish state: $!\n";
+    sync_dir(dirname($dst));
+}
+sub publish_transaction {
+    atomic_json("$STATE/logs-dirty.json", {dirty => 1});
+    for my $entry (values %{$tx->{mboxes}}) {
+        if ($entry->{base}) { same_identity(destination($entry->{path}), $entry->{final_identity}); }
+        else { publish_link($entry->{delta}, $entry->{path}, $entry->{final_identity}, 0, undef); }
+        fault('during_publish');
+    }
+    rows("$STATE/tx/ops.jsonl", sub {
+        my ($op) = @_;
+        if (!$op->{replace} && $op->{final} =~ m{\A(.+)/(?:new|cur)/([^/]+)\z}) {
+            my $temporary = "$1/tmp/$2";
+            publish_link($op->{stage}, $temporary, $op->{identity}, 0, undef);
+            publish_link($temporary, $op->{final}, $op->{identity}, 0, undef);
+            fault('during_publish');
+            unlink(destination($temporary)) or die "cannot remove published Maildir staging: $!\n";
+            sync_dir(dirname(destination($temporary)));
+        } else {
+            publish_link(@{$op}{qw(stage final identity replace base)});
+            fault('during_publish');
+        }
+    });
+    publish_state('.conversion/tx/outcomes.jsonl', ".conversion/folders/$tx->{id}.jsonl", $tx->{outcomes_identity});
+    publish_state('.conversion/tx/folder.json', ".conversion/folders/$tx->{id}.json", $tx->{folder_identity});
+    fault('after_publish');
+    # Rename the completed journal before deletion. A crash during cleanup
+    # cannot leave a half-deleted live transaction that needs recovery.
+    rename("$STATE/tx", "$STATE/finished") or die "cannot retire transaction: $!\n";
+    sync_dir($STATE);
+    fault('after_retire');
+    clean_private("$STATE/finished");
+    undef $tx;
+}
+sub verify_suffix {
+    my ($entry) = @_;
+    my $path = destination($entry->{path});
+    my $base = $entry->{base};
+    same_identity($path, $base, 1);
+    my $size = (stat($path))[7];
+    my $extra = $size - $base->{size};
+    die "unexpected mbox size during recovery\n" if $extra < 0 || $extra > $entry->{delta_identity}{size};
+    my $in = read_file_handle($path);
+    seek($in, $base->{size}, 0) or die "cannot seek mbox: $!\n";
+    my $delta = read_file_handle(destination($entry->{delta}));
+    while ($extra) {
+        my $n = $extra < 65536 ? $extra : 65536;
+        read($in, my $a, $n) == $n && read($delta, my $b, $n) == $n
+            or die "cannot read recovery suffix\n";
+        die "external edit to uncommitted mbox suffix\n" unless $a eq $b;
+        $extra -= $n;
+    }
+    close($in); close($delta);
+}
+sub recover {
+    clean_private("$STATE/finished");
+    if (!-d "$STATE/tx") {
+        rebuild_logs() if -e "$STATE/logs-dirty.json";
+        return;
+    }
+    if (!-e "$STATE/tx/journal.json") { clean_private("$STATE/tx"); return; }
+    $tx = json_read(destination('.conversion/tx/journal.json'));
+    if (-e "$STATE/tx/commit.json") {
+        out('RECOVERY: completing committed folder ' . shown($tx->{folder}));
+        publish_transaction();
+    } else {
+        out('RECOVERY: rolling back unfinished folder ' . shown($tx->{folder}));
+        for my $entry (values %{$tx->{mboxes}}) {
+            next unless $entry->{base} && $tx->{phase} eq 'appending';
+            same_identity(destination($entry->{delta}), $entry->{delta_identity});
+            verify_suffix($entry);
+            sysopen(my $fh, destination($entry->{path}), O_WRONLY | O_NOFOLLOW)
+                or die "cannot open rollback target: $!\n";
+            truncate($fh, $entry->{base}{size}) or die "cannot roll back mbox: $!\n";
+            sync_close($fh);
+        }
+        clean_private("$STATE/tx"); undef $tx;
+    }
+    rebuild_logs();
+}
+sub verify_export {
+    each_entry("$STATE/folders", sub {
+        my ($name) = @_;
+        return unless $name =~ /\A[0-9a-f]{64}\.json\z/;
+        my $record = json_read(destination(".conversion/folders/$name"));
+        die "folder mapping mismatch\n" unless $record->{box} eq folder_map($record->{folder});
+        for my $path (keys %{$record->{mboxes}}) { same_identity(destination($path), $record->{mboxes}{$path}); }
+        if ($target eq 'maildir') {
+            same_identity(destination("$record->{box}/dovecot-keywords"), $record->{keywords}) if $record->{keywords};
+            (my $outcomes = $name) =~ s/\.json\z/.jsonl/;
+            my $expected = 0;
+            rows(destination(".conversion/folders/$outcomes"), sub {
+                my ($row) = @_;
+                if ($row->{outcome} eq 'converted') {
+                    same_identity(destination($row->{output}), $row->{identity});
+                    $expected++;
+                }
+            });
+            my $actual = 0;
+            for my $subdir (qw(tmp new cur)) {
+                my $dir = destination("$record->{box}/$subdir");
+                each_entry($dir, sub {
+                    my ($entry) = @_;
+                    die "unexpected Maildir staging or non-message entry\n"
+                        if $subdir eq 'tmp' || -l "$dir/$entry" || !-f "$dir/$entry";
+                    $actual++;
+                });
+            }
+            die "unexpected additional Maildir messages\n" unless $actual == $expected;
+        }
+    });
+}
+sub rebuild_logs {
+    my $failed = "$DST/conversion-failures.log.next";
+    my $empty = "$DST/empty-bodies.log.next";
+    for ($failed, $empty) { unlink($_) or die "cannot remove old log staging: $!\n" if -e $_ || -l $_; }
+    my $fail = new_file($failed); my $review = new_file($empty);
+    my $count = 0;
+    each_entry("$STATE/folders", sub {
+        my ($name) = @_;
+        return unless $name =~ /\A[0-9a-f]{64}\.jsonl\z/;
+        rows(destination(".conversion/folders/$name"), sub {
+            my ($record) = @_;
+            if ($record->{outcome} eq 'failed') {
+                row($fail, {path => $record->{path}, reason => $record->{reason}}); $count++;
+            } elsif ($record->{outcome} eq 'converted' && $record->{empty}) {
+                row($review, {path => $record->{path}});
+            }
+        });
+    });
+    sync_close($fail); sync_close($review);
+    for my $pair ([$failed, 'conversion-failures.log'], [$empty, 'empty-bodies.log']) {
+        rename($pair->[0], destination($pair->[1])) or die "cannot publish log: $!\n";
+    }
+    sync_dir($DST);
+    if (-e "$STATE/logs-dirty.json") {
+        unlink("$STATE/logs-dirty.json") or die "cannot clear dirty-log marker: $!\n";
+        sync_dir($STATE);
+    }
+    return $count;
+}
+sub run_retry {
+    my $log = destination('conversion-failures.log');
+    die "missing conversion-failures.log\n" unless -f $log;
+    clean_private("$STATE/queue"); directory("$STATE/queue"); directory("$STATE/queue/seen");
+    # Validate the whole queue before processing any message. Deduplication and
+    # grouping are on disk, so a large failure queue does not become a hash.
+    rows($log, sub {
+        my ($row) = @_;
+        my $path = $row->{path};
+        die "invalid failure record\n" unless defined($path) && !ref($path)
+            && defined($row->{reason}) && !ref($row->{reason});
+        safe_components($SRC, $path, 1);
+        die "non-message filename in retry queue\n" unless basename($path) =~ /\A,?\d+\z/;
+        my $rel = dirname($path); $rel = '' if $rel eq '.';
+        my $fid = folder_id($rel);
+        die "unknown folder in retry queue\n" unless -f folder_record($rel);
+        my $key = sha256_hex($path);
+        return if -e "$STATE/queue/seen/$key";
+        my $seen = new_file("$STATE/queue/seen/$key"); close($seen);
+        sysopen(my $fh, "$STATE/queue/$fid.jsonl", O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW, 0600)
+            or die "cannot group retry queue: $!\n";
+        row($fh, $row); close($fh) or die "cannot close retry queue: $!\n";
+    });
+    # Never accept a forged entry for an already committed successful message.
+    # Also require every pending failure to remain in the queue.
+    each_entry("$STATE/folders", sub {
+        my ($name) = @_;
+        return unless $name =~ /\A[0-9a-f]{64}\.jsonl\z/;
+        rows("$STATE/folders/$name", sub {
+            my ($row) = @_;
+            my $key = sha256_hex($row->{path});
+            my $listed = -e "$STATE/queue/seen/$key";
+            die "retry queue disagrees with committed failures\n"
+                if ($row->{outcome} eq 'failed') != !!$listed;
+            if ($listed) {
+                my $fh = new_file("$STATE/queue/seen/$key.valid"); close($fh);
+            }
+        });
+    });
+    each_entry("$STATE/queue/seen", sub {
+        my ($name) = @_;
+        return if $name =~ /\.valid\z/;
+        die "unknown message in retry queue\n" unless -e "$STATE/queue/seen/$name.valid";
+    });
+    each_entry("$STATE/queue", sub {
+        my ($name) = @_;
+        return unless $name =~ /\A([0-9a-f]{64})\.jsonl\z/;
+        my $record = json_read("$STATE/folders/$1.json");
+        process_folder($record->{folder}, "$STATE/queue/$name");
+    });
+    clean_private("$STATE/queue");
+}
+sub usage {
+    my ($status) = @_;
+    my $fh = $status ? \*STDERR : \*STDOUT;
+    print {$fh} <<'HELP';
+Usage:
+  mh2mail [--mode=MODE] [--target=TARGET] SOURCE DESTINATION
+  mh2mail --retry SOURCE DESTINATION
+  mh2mail --help
+
+Modes: plain-mh (default), sylpheed, claws.
+Targets: thunderbird (default, mboxrd), maildir (Dovecot-compatible).
+An explicit destination outside SOURCE is required. Stop source changes and
+keep the export out of live mail clients until retries are complete.
+Zero-byte messages are skipped with warnings. Malformed messages are logged
+and conversion continues. Valid empty bodies are exported and listed for review.
+Logs: conversion.log, conversion-failures.log, empty-bodies.log in DESTINATION.
+Retry uses saved mode/target settings and retries only outstanding failures.
+Repeat an interrupted full command to resume; use --retry after a completed pass.
+Claws spam uses Dovecot $Junk for Maildir and $Junk plus mh2mail-junk tags for
+Thunderbird (native junk classification is not promised). Unsupported states:
+locked, watch-thread, ignore-thread, and persistent new-mail notifications.
+Exit codes: 0 complete, 1 outstanding message failures, 2 usage/fatal error.
+
+Examples:
+  mh2mail --mode=claws --target=thunderbird SOURCE EXPORT
+  mh2mail --target=maildir SOURCE MAILDIR
+  mh2mail --retry SOURCE EXPORT
+HELP
+    exit $status;
+}
+
+sub encodeBASE64 {
+    my $s = shift @_;
+    my $B64Chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+,';
+    my $p = 0;  # phase: 1 / 2 / 3 / 1 / 2 / 3...
+    my $e = ''; # base64-encoded string
+    my $t;
+    my $i;
+
+    for ($i = 0; $i < length($s); $i++) {
+            my $c = substr($s, $i, 1);
+            if ($p == 0) {
+                    $e .= substr($B64Chars, ((ord($c) & 252) >> 2), 1);
+                    $t = (ord($c) & 3);
+                    $p = 1;
+            } elsif ($p == 1) {
+                    $e .= substr($B64Chars, (($t << 4) + ((ord($c) & 240) >> 4)), 1);
+                    $t = (ord($c) & 15);
+                    $p = 2;
+            } elsif ($p == 2) {
+                    $e .= substr($B64Chars, (($t << 2) + ((ord($c) & 192) >> 6)), 1);
+                    $e .= substr($B64Chars, ord($c) & 63, 1);
+                    $p = 0;
+            }
+    }
+
+    # flush buffer
+    if ($p == 1) {
+            $e .= substr($B64Chars, $t << 4, 1);
+    } elsif ($p == 2) {
+            $e .= substr($B64Chars, $t << 2, 1);
+    }
+    return $e;
+}
+
+sub convert_dirname {
+    # input a directory
+    # output the final part of the name.
+    my $name = shift @_;
+    my $b64_s = '';    # buffer for substring to be base64-encoded
+    my $utf7_s = '';   # imap-utf7-encoded string
+    my $i;
+    $name =~ s@/$@@;
+    $name =~ s@^.*/@@;
+
+    for ($i = 0; $i < length($name); $i++) {
+            my $c = substr($name, $i, 1);
+            my $ord_c = ord($c);
+            if ((($ord_c >= 0x20) and ($ord_c <= 0x25)) or
+                (($ord_c >= 0x27) and ($ord_c <= 0x2d)) or
+                (($ord_c >= 0x30) and ($ord_c <= 0x7e))) {
+                    if ($b64_s) {
+                            $utf7_s = $utf7_s . '&' . encodeBASE64($b64_s) .'-';
+                            $b64_s = '';
+                    }
+                    $utf7_s = $utf7_s . $c;
+            } elsif ($ord_c == 0x26) { # ampersand
+                    if ($b64_s) {
+                            $utf7_s = $utf7_s . '&' . encodeBASE64($b64_s) . '-';
+                            $b64_s = '';
+                    }
+                    $utf7_s = $utf7_s . '&-';
+            } else {
+                    $b64_s = $b64_s . chr(0) . $c;
+            }
+    }
+
+    # flush buffer
+    if ($b64_s) {
+            $utf7_s = $utf7_s . '&' . encodeBASE64($b64_s) . '-';
+            $b64_s = '';
+    }
+    return $utf7_s;
+}
+
+sub maildir_flags {
+    my ($info, $junk_flag) = @_;
+    my %flags;
+    $flags{F} = 1 if $info->{marked};
+    $flags{P} = 1 if $info->{forwarded};
+    $flags{R} = 1 if $info->{replied};
+    $flags{S} = 1 if $info->{read};
+    $flags{T} = 1 if $info->{deleted};
+    $flags{$junk_flag} = 1 if $info->{spam} && defined $junk_flag;
+    return join('', sort keys %flags);
+}
+
+sub read_mark_file {
+    my $mark_path = shift @_;
+    my $mark_mode = shift @_;
+    my %folder = ();
+    my $version;
+    my $byte_order;
+
+    sysopen(my $mark_handle, $mark_path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK) or do {
+        warn "WARN: unable to open $mark_path: $!; using plain-MH inference for this folder.\n";
+        return undef;
+    };
+    unless (-f $mark_handle) {
+        close $mark_handle;
+        warn "WARN: $mark_path is not a regular file; using plain-MH inference for this folder.\n";
+        return undef;
+    }
+    binmode $mark_handle;
+
+    my $version_length = read($mark_handle, $version, 4);
+    if (!defined $version_length || $version_length != 4) {
+        close $mark_handle;
+        warn "WARN: $mark_path has no complete version number; using plain-MH inference for this folder.\n";
+        return undef;
+    }
+
+    if ($version eq pack('V', 2)) {
+        $byte_order = 'V';
+    } elsif ($version eq pack('N', 2)) {
+        $byte_order = 'N';
+    } else {
+        close $mark_handle;
+        warn "WARN: $mark_path is not a supported version-2 mark file; using plain-MH inference for this folder.\n";
+        return undef;
+    }
+
+    while (1) {
+        my ($message, $flags);
+        my $message_length = read($mark_handle, $message, 4);
+
+        if (!defined $message_length) {
+            close $mark_handle;
+            warn "WARN: unable to read $mark_path: $!; using plain-MH inference for this folder.\n";
+            return undef;
+        }
+        last if $message_length == 0;
+        if ($message_length != 4) {
+            close $mark_handle;
+            warn "WARN: $mark_path ends with a partial message number; using plain-MH inference for this folder.\n";
+            return undef;
+        }
+
+        my $flags_length = read($mark_handle, $flags, 4);
+        if (!defined $flags_length || $flags_length != 4) {
+            close $mark_handle;
+            warn "WARN: $mark_path has no complete flags value for a message; using plain-MH inference for this folder.\n";
+            return undef;
+        }
+
+        my $message_int = unpack($byte_order, $message);
+        my $flags_int = unpack($byte_order, $flags);
+        # Decode only the active message, rather than retaining a hash of
+        # output-specific fields for every message in a large MH folder.
+        $folder{$message_int} = $flags_int;
+    }
+
+    close $mark_handle;
+    return \%folder;
+}
+
+sub ensure_junk_keyword {
+    my $maildir = shift @_;
+    my $keywords_path = "$maildir/dovecot-keywords";
+    my $uidlist_path = "$maildir/dovecot-uidlist";
+    my $uidlist_handle;
+    my $contents = '';
+    my %index_keyword;
+    my %keyword_index;
+    my $junk_index;
+
+    if (-e $uidlist_path) {
+        open $uidlist_handle, '+<', $uidlist_path
+            or die "Fatal: unable to open $uidlist_path for locking: $!\n";
+        flock($uidlist_handle, LOCK_EX)
+            or die "Fatal: unable to lock $uidlist_path: $!\n";
+    }
+
+    if (-e $keywords_path) {
+        open my $keywords_handle, '<', $keywords_path
+            or die "Fatal: unable to read $keywords_path: $!\n";
+        local $/;
+        $contents = <$keywords_handle>;
+        $contents = '' if !defined $contents;
+        close $keywords_handle
+            or die "Fatal: unable to close $keywords_path: $!\n";
+    }
+
+    foreach my $line (split /\n/, $contents, -1) {
+        $line =~ s/\r$//;
+        next if $line =~ /^\s*$/;
+
+        if ($line !~ /^\s*(\d+)\s+(\S+)\s*$/) {
+            die "Fatal: malformed keyword mapping in $keywords_path: $line\n";
+        }
+
+        my $index = 0 + $1;
+        my $keyword = $2;
+        my $normalized_keyword = lc $keyword;
+
+        if ($index < 0 || $index > 25) {
+            die "Fatal: keyword index $index in $keywords_path is outside 0..25.\n";
+        }
+        if (exists $index_keyword{$index}
+                && lc($index_keyword{$index}) ne $normalized_keyword) {
+            die "Fatal: conflicting mappings for keyword index $index in $keywords_path.\n";
+        }
+        if (exists $keyword_index{$normalized_keyword}
+                && $keyword_index{$normalized_keyword} != $index) {
+            die "Fatal: keyword $keyword is mapped to multiple indices in $keywords_path.\n";
+        }
+
+        $index_keyword{$index} = $keyword;
+        $keyword_index{$normalized_keyword} = $index;
+        $junk_index = $index if $normalized_keyword eq lc('$Junk');
+    }
+
+    return chr(ord('a') + $junk_index) if defined $junk_index;
+
+    for my $index (0 .. 25) {
+        if (!exists $index_keyword{$index}) {
+            $junk_index = $index;
+            last;
+        }
+    }
+    if (!defined $junk_index) {
+        die "Fatal: no free Dovecot keyword slot is available in $keywords_path.\n";
+    }
+
+    $contents .= "\n" if length($contents) && $contents !~ /\n\z/;
+    $contents .= "$junk_index \$Junk\n";
+
+    my ($temporary_path, $temporary_handle);
+    for my $attempt (0 .. 99) {
+        $temporary_path = "$keywords_path.tmp.$$.$attempt";
+        if (sysopen($temporary_handle, $temporary_path,
+                    O_WRONLY | O_CREAT | O_EXCL, 0600)) {
+            last;
+        }
+        undef $temporary_handle;
+        next if $! == EEXIST;
+        die "Fatal: unable to create temporary keyword file beside $keywords_path: $!\n";
+    }
+    defined $temporary_handle
+        or die "Fatal: unable to allocate a temporary keyword file beside $keywords_path.\n";
+
+    if (!print {$temporary_handle} $contents) {
+        my $error = $!;
+        close $temporary_handle;
+        unlink $temporary_path;
+        die "Fatal: unable to write $temporary_path: $error\n";
+    }
+    if (!close $temporary_handle) {
+        my $error = $!;
+        unlink $temporary_path;
+        die "Fatal: unable to close $temporary_path: $error\n";
+    }
+    if (!rename $temporary_path, $keywords_path) {
+        my $error = $!;
+        unlink $temporary_path;
+        die "Fatal: unable to replace $keywords_path atomically: $error\n";
+    }
+
+    return chr(ord('a') + $junk_index);
+}
+
+# The maildirmake function
+# ------------------------
+# 
+# It does the same thing that the maildirmake binary that 
+# comes with courier-imap distribution
+#
+sub maildirmake {
+    my ($path) = @_;
+    directory($path);
+    for my $subdir (qw(tmp new cur)) {
+        die "unsafe Maildir subdirectory\n" if -l "$path/$subdir";
+        directory("$path/$subdir");
+    }
+}

@@ -1,3 +1,8 @@
+# mh2mail provenance
+
+This file preserves the upstream project names, URLs and original usage examples
+as historical attribution. Current mh2mail usage is documented in README.md.
+
 
 # Original README.md [vuntz/mh2maildir](https://github.com/vuntz/mh2maildir)
 

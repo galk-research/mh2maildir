@@ -29,7 +29,7 @@ subtest 'keyword update waits for exclusive access to the uidlist' => sub {
         write_file($key, "0 saved\n");
         flock($lock, LOCK_UN) or die $!;
     };
-    my ($status, undef, $err) = run_cli($root, $while_locked, '--mode=claws', $src, $dst);
+    my ($status, undef, $err) = run_cli($root, $while_locked, '--target=maildir', '--mode=claws', $src, $dst);
     is($status, 0, 'conversion resumed') or diag $err;
     is(read_file($key), "0 saved\n1 \$Junk\n", 'mapping read after acquiring the lock');
     check_box($box, ["$src/1", 'cur', 'Sb']);
@@ -60,7 +60,7 @@ subtest 'each nested mailbox has its own keyword mapping' => sub {
     my $original = (stat $key)[1];
     my $reused = (stat $existing)[1];
 
-    is(convert($root, $dst, '--mode=claws'), '', 'no warnings');
+    like(convert($root, $dst, '--mode=claws'), qr/using source mtime/, 'date fallback warns');
     check_box($parent, ["$src/1", 'cur', 'FPRSTb']);
     check_box($fresh, ["$src/Fresh/1", 'cur', 'FPRSTa']);
     check_box($reuse, ["$src/Fresh/Reuse/1", 'cur', 'FPRSTz']);
@@ -95,7 +95,7 @@ for my $case (
         mkdir "$dst/.MH" or die $!;
         my $key = "$dst/.MH/dovecot-keywords";
         write_file($key, $mapping);
-        my ($status, undef, $err) = run_cli($root, '--mode=claws', $src, $dst);
+        my ($status, undef, $err) = run_cli($root, '--target=maildir', '--mode=claws', $src, $dst);
         ok($status != 0, 'conversion failed');
         like($err, $reason, 'specific diagnostic');
         is(read_file($key), $mapping, 'existing mapping intact');

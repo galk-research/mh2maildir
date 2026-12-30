@@ -4,7 +4,7 @@ use File::Temp qw(tempdir);
 use FindBin qw($Bin);
 use Test::More;
 
-my $root = tempdir('mh2maildir-XXXXXXXX', DIR => '/tmp', CLEANUP => 1);
+my $root = tempdir('mh2mail-XXXXXXXX', DIR => '/tmp', CLEANUP => 1);
 my $src = "$root/MH";
 mkdir $src or die "$src: $!";
 my $message = "Subject: fallback\nReplied: yes\n\nOriginal body\n";
@@ -18,7 +18,7 @@ sub check_conversion {
     my ($name, @options) = @_;
     my $dst = "$root/$name";
     subtest $name => sub {
-        is(system($^X, "$Bin/../mh2maildir", @options, $src, $dst), 0,
+        is(system($^X, "$Bin/../mh2mail", "--target=maildir", @options, $src, $dst), 0,
            'conversion succeeds') or return;
         my @files = glob("$dst/.MH/cur/*");
         is(scalar @files, 1, 'one message in cur') or return;
